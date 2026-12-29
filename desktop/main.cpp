@@ -41,6 +41,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <list>
 #include <map>
 #include <mutex>
@@ -929,12 +930,10 @@ struct App {
             if (item.kind == "jw") {
                 auto [full_m, seas] = kd::fetch_jw_details_and_seasons(item.id);
                 if (full_m.id.empty()) full_m = item;
-                kd::RichMeta rm = kd::fetch_rich_meta(full_m);
-                post_main([this, my_gen, full_m, seas, rm, auto_play, target_s, target_e]() {
+                post_main([this, my_gen, full_m, seas, auto_play, target_s, target_e]() {
                     if (my_gen != data_gen.load()) return;
                     detail_item = full_m;
                     detail_seasons = seas;
-                    detail_rich = rm;
                     detail_loading = false;
                     if (target_s > 0) {
                         for (size_t i = 0; i < seas.size(); ++i) {
@@ -955,6 +954,13 @@ struct App {
                         int e0 = (detail_seasons.empty() || detail_seasons[0].episodes.empty()) ? 1 : detail_seasons[0].episodes[0].number;
                         std::thread([ty, tid, s0, e0, iid]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true, iid); }).detach();
                     }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                });
+                // Load cast/awards/directors asynchronously so they NEVER block detail or playback!
+                kd::RichMeta rm = kd::fetch_rich_meta(full_m);
+                post_main([this, my_gen, rm]() {
+                    if (my_gen != data_gen.load()) return;
+                    detail_rich = rm;
                     InvalidateRect(hwnd, nullptr, FALSE);
                 });
             } else {
@@ -994,10 +1000,14 @@ struct App {
         status_msg = "Loading Movies, TV & Anime...";
         trigger_update_check(false);
         std::thread([this]() {
-            auto jw_pop = kd::fetch_jw_popular("ALL", 24);
-            auto jw_mov = kd::fetch_jw_popular("MOVIE", 20);
-            auto jw_shw = kd::fetch_jw_popular("SHOW", 20);
-            auto an_tr = kd::fetch_anime_trending(16);
+            auto f_pop = std::async(std::launch::async, []() { return kd::fetch_jw_popular("ALL", 24); });
+            auto f_mov = std::async(std::launch::async, []() { return kd::fetch_jw_popular("MOVIE", 20); });
+            auto f_shw = std::async(std::launch::async, []() { return kd::fetch_jw_popular("SHOW", 20); });
+            auto f_ani = std::async(std::launch::async, []() { return kd::fetch_anime_trending(16); });
+            auto jw_pop = f_pop.get();
+            auto jw_mov = f_mov.get();
+            auto jw_shw = f_shw.get();
+            auto an_tr = f_ani.get();
             post_main([this, jw_pop, jw_mov, jw_shw, an_tr]() {
                 jw_popular = jw_pop;
                 jw_movies = jw_mov;
@@ -1018,8 +1028,10 @@ struct App {
         status_msg = "Searching \"" + q + "\"...";
         int my_gen = ++data_gen;
         std::thread([this, my_gen, q]() {
-            auto jw = kd::fetch_jw_search(q, 16);
-            auto an = kd::fetch_anime_search(q, 12);
+            auto f_jw = std::async(std::launch::async, [q]() { return kd::fetch_jw_search(q, 16); });
+            auto f_an = std::async(std::launch::async, [q]() { return kd::fetch_anime_search(q, 12); });
+            auto jw = f_jw.get();
+            auto an = f_an.get();
             std::vector<kd::MediaItem> merged;
             size_t mx = std::max(jw.size(), an.size());
             for (size_t i = 0; i < mx; ++i) {

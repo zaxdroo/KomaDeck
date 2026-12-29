@@ -24,17 +24,20 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -58,11 +61,25 @@ class MainActivity : AppCompatActivity() {
     private var searchQuery = ""
     private var lastUpdateInfo = UpdateInfo()
     private var catalogLoading = false
+    private var inDetailView = false
+    private var detailJob: Job? = null
+    private var prewarmJob: Job? = null
+    private var searchJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = KomaStore(this)
         buildRootUi()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (inDetailView) {
+                    renderTab(activeTab)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
         showLastCrashIfAny()
         loadCatalog()
         checkUpdatesQuietly()
@@ -87,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         if (jwPopular.isEmpty() && animeList.isEmpty()) {
             if (!catalogLoading) loadCatalog()
-        } else if (activeTab == "home" || activeTab == "library") {
+        } else if (!inDetailView && (activeTab == "home" || activeTab == "library")) {
             renderTab(activeTab)
         }
     }
@@ -247,23 +264,24 @@ class MainActivity : AppCompatActivity() {
         catalogLoading = true
         showMessage("Loading Movies, TV & Anime...")
         scope.launch {
-            coroutineScope {
-                val popD = async { KomaApi.fetchJwPopular("ALL", 24) }
-                val aniD = async { KomaApi.fetchAnimeTrending(18) }
-                val movD = async { KomaApi.fetchJwPopular("MOVIE", 20) }
-                val shwD = async { KomaApi.fetchJwPopular("SHOW", 20) }
+            try {
+                coroutineScope {
+                    val popD = async { withTimeoutOrNull(12_000L) { KomaApi.fetchJwPopular("ALL", 24) } ?: emptyList() }
+                    val aniD = async { withTimeoutOrNull(12_000L) { KomaApi.fetchAnimeTrending(18) } ?: emptyList() }
+                    val movD = async { withTimeoutOrNull(12_000L) { KomaApi.fetchJwPopular("MOVIE", 20) } ?: emptyList() }
+                    val shwD = async { withTimeoutOrNull(12_000L) { KomaApi.fetchJwPopular("SHOW", 20) } ?: emptyList() }
 
-                val pop = popD.await()
-                val ani = aniD.await()
-                jwPopular = pop; animeList = ani
-                if (pop.isNotEmpty() || ani.isNotEmpty()) {
-                    catalogLoading = false
-                    renderTab(activeTab)
+                    val pop = popD.await()
+                    val ani = aniD.await()
+                    jwPopular = pop; animeList = ani
+                    if ((pop.isNotEmpty() || ani.isNotEmpty()) && !inDetailView) {
+                        catalogLoading = false
+                        renderTab(activeTab)
+                    }
+                    jwMovies = movD.await()
+                    jwShows = shwD.await()
                 }
-                jwMovies = movD.await()
-                jwShows = shwD.await()
-                catalogLoading = false
-                if (jwPopular.isEmpty() && animeList.isEmpty()) {
+                if (jwPopular.isEmpty() && animeList.isEmpty() && !inDetailView) {
                     contentFrame.removeAllViews()
                     val box = LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.VERTICAL
@@ -273,14 +291,18 @@ class MainActivity : AppCompatActivity() {
                     box.addView(txt("Could not reach catalog servers.", 15f, Color.parseColor("#CFCFD9")).apply { setPadding(0, 0, 0, dp(12)) })
                     box.addView(pillBtn("Retry", true) { loadCatalog() })
                     contentFrame.addView(box)
-                } else if (activeTab == "movies") {
+                } else if (activeTab == "movies" && !inDetailView) {
                     renderTab("movies")
                 }
+            } finally {
+                catalogLoading = false
             }
         }
     }
 
     private fun renderTab(tab: String) {
+        detailJob?.cancel()
+        inDetailView = false
         activeTab = tab
         highlightNav()
         contentFrame.removeAllViews()
@@ -487,21 +509,35 @@ class MainActivity : AppCompatActivity() {
             background = roundedBg(Color.parseColor("#14141C"), Color.parseColor("#353542"), 8)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
         }
+        val statusTv = txt("", 12.5f, Color.parseColor("#9C9CA8")).apply {
+            visibility = View.GONE
+            setPadding(dp(16), 0, dp(16), dp(8))
+        }
         val run = {
             val q = et.text.toString().trim()
             if (q.isNotEmpty()) {
                 searchQuery = q
-                scope.launch {
-                    val jw = KomaApi.fetchJwSearch(q, 14)
-                    val an = KomaApi.fetchAnimeSearch(q, 10)
-                    val merged = mutableListOf<MediaItem>()
-                    val mx = maxOf(jw.size, an.size)
-                    for (i in 0 until mx) {
-                        if (i < jw.size) merged.add(jw[i])
-                        if (i < an.size) merged.add(an[i])
+                searchJob?.cancel()
+                statusTv.text = "Searching \"$q\"..."
+                statusTv.visibility = View.VISIBLE
+                searchJob = scope.launch {
+                    val merged = coroutineScope {
+                        val jwD = async { withTimeoutOrNull(10_000L) { KomaApi.fetchJwSearch(q, 14) } ?: emptyList() }
+                        val anD = async { withTimeoutOrNull(10_000L) { KomaApi.fetchAnimeSearch(q, 10) } ?: emptyList() }
+                        val jw = jwD.await()
+                        val an = anD.await()
+                        val out = mutableListOf<MediaItem>()
+                        val mx = maxOf(jw.size, an.size)
+                        for (i in 0 until mx) {
+                            if (i < jw.size) out.add(jw[i])
+                            if (i < an.size) out.add(an[i])
+                        }
+                        out
                     }
                     searchResults = merged
-                    renderTab("search")
+                    if (!inDetailView && activeTab == "search") {
+                        renderTab("search")
+                    }
                 }
             }
         }
@@ -509,6 +545,7 @@ class MainActivity : AppCompatActivity() {
         bar.addView(et)
         bar.addView(pillBtn("Go", true) { run() })
         col.addView(bar)
+        col.addView(statusTv)
 
         val qs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(dp(16), 0, dp(16), dp(12)) }
         val qr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -519,8 +556,12 @@ class MainActivity : AppCompatActivity() {
         }
         qs.addView(qr); col.addView(qs)
 
-        val list = if (searchResults.isNotEmpty()) searchResults else jwPopular.take(12)
-        val lbl = if (searchResults.isNotEmpty()) "Results for \"$searchQuery\"" else "Popular Right Now"
+        val list = if (searchResults.isNotEmpty()) searchResults else if (searchQuery.isBlank()) jwPopular.take(12) else emptyList()
+        val lbl = when {
+            searchResults.isNotEmpty() -> "Results for \"$searchQuery\""
+            searchQuery.isNotBlank() -> "No matches for \"$searchQuery\""
+            else -> "Popular Right Now"
+        }
         renderGridSection(col, lbl, list)
     }
 
@@ -560,114 +601,119 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openDetail(initial: MediaItem, autoPlay: Boolean = false, targetSeason: Int = 1, targetEp: Int = 1, resumeMs: Long = 0L) {
+        detailJob?.cancel()
+        prewarmJob?.cancel()
+        inDetailView = true
         contentFrame.removeAllViews()
         val sv = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#060608")) }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         sv.addView(col)
         contentFrame.addView(sv)
 
-        val loading = txt("Loading details...", 14f, Color.parseColor("#A8A8B6")).apply { setPadding(dp(16), dp(24), dp(16), dp(16)) }
-        col.addView(loading)
+        var currentItem = initial
+        var currentSeasons = KomaApi.seasonsCache[initial.id] ?: emptyList()
+        var currentAnimeEps = KomaApi.animeEpsCache[initial.id] ?: emptyList()
 
-        scope.launch {
-            var item = initial
-            var seasons = listOf<SeasonItem>()
-            var animeEps = listOf<EpisodeItem>()
-            var rich = RichMeta()
-            coroutineScope {
-                if (initial.kind == "jw") {
-                    val detD = async { KomaApi.fetchJwDetailsAndSeasons(initial.id) }
-                    val (full, seas) = detD.await()
-                    if (full != null) item = full
-                    seasons = seas
-                    // Pre-warm first episode / movie stream in background while rich metadata loads!
-                    if (!autoPlay && item.tmdbId.isNotBlank()) {
-                        val s0 = seasons.firstOrNull()?.number ?: 1
-                        val e0 = seasons.firstOrNull()?.episodes?.firstOrNull()?.number ?: 1
-                        launch { KomaApi.resolveCinemaStream(item.type, item.tmdbId, s0, e0, item.imdbId) }
-                    }
-                    rich = KomaApi.fetchRichMeta(item)
-                } else {
-                    val epD = async { KomaApi.fetchAnimeEpisodes(initial.id) }
-                    val rmD = async { KomaApi.fetchAnimeRichMeta(initial.title) }
-                    animeEps = epD.await()
-                    rich = rmD.await()
-                    val cleanBanner = rich.bannerUrl.takeIf { it.isNotBlank() && it != "null" } ?: ""
-                    val cleanCover = rich.coverUrl.takeIf { it.isNotBlank() && it != "null" } ?: ""
-                    item = item.copy(
-                        synopsis = rich.synopsis.ifBlank { item.synopsis },
-                        poster = cleanCover.ifBlank { item.poster },
-                        backdrop = cleanBanner.ifBlank { cleanCover.ifBlank { item.poster } },
-                        imdbScore = if (rich.score > 0) rich.score else item.imdbScore,
-                        year = if (rich.year > 0) rich.year else item.year,
-                        genres = if (rich.genres.isNotEmpty()) rich.genres else item.genres
-                    )
-                }
+        // Render framed hero + Back + Play IMMEDIATELY (never trap the user on a blank "Loading details..." screen!)
+        val heroUrl0 = currentItem.backdrop.takeIf { it.isNotBlank() && it != "null" }
+            ?: currentItem.poster.takeIf { it.isNotBlank() && it != "null" } ?: ""
+        val hf = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(250))
+        }
+        val bg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.55f
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        ImgLoader.load(scope, bg, heroUrl0)
+        hf.addView(bg)
+        hf.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#66060608"), Color.parseColor("#B0060608"), Color.parseColor("#FF060608"))
+            )
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        })
+        hf.addView(pillBtn("← Back", false) { renderTab(activeTab) }.apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                leftMargin = dp(14); topMargin = dp(12)
             }
+        })
+        val heroRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(16), 0, dp(16), dp(14))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        }
+        val posterFrame = FrameLayout(this).apply {
+            background = roundedBg(Color.parseColor("#181822"), Color.parseColor("#363646"), 8)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(86), dp(126)).apply { rightMargin = dp(14) }
+        }
+        val piv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        ImgLoader.load(scope, piv, currentItem.poster.ifBlank { heroUrl0 })
+        posterFrame.addView(piv)
+        heroRow.addView(posterFrame)
 
-            if (autoPlay) {
-                val ep = if (item.kind == "jw" && item.type == "SHOW") {
-                    seasons.find { it.number == targetSeason }?.episodes?.find { it.number == targetEp }
-                        ?: seasons.firstOrNull()?.episodes?.firstOrNull()
-                } else if (item.kind == "anime") {
-                    animeEps.find { it.number == targetEp } ?: animeEps.firstOrNull()
-                } else null
-                launchPlayer(item, ep?.season ?: targetSeason, ep?.number ?: targetEp, ep?.title ?: "", ep?.id ?: "", resumeMs)
-            }
+        val titleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val titleTv = txt(currentItem.title, 20f, Color.WHITE, true).apply {
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleBox.addView(titleTv)
+        val teleTv = txt("", 11.5f, Color.parseColor("#C8C8D6")).apply { setPadding(0, dp(5), 0, 0) }
+        titleBox.addView(teleTv)
+        val genresTv = txt("", 11f, Color.parseColor("#8F8FA0")).apply { setPadding(0, dp(3), 0, 0) }
+        titleBox.addView(genresTv)
+        heroRow.addView(titleBox)
+        hf.addView(heroRow)
+        col.addView(hf)
 
-            col.removeAllViews()
-            // Clean framed Hero: real backdrop (never "null"!) + side poster card + crisp title
-            val heroUrl = item.backdrop.takeIf { it.isNotBlank() && it != "null" }
-                ?: item.poster.takeIf { it.isNotBlank() && it != "null" } ?: ""
-            val hf = FrameLayout(this@MainActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(250))
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(6), dp(16), dp(24)) }
+        var synExpanded = false
+        val synTv = txt("", 13f, Color.parseColor("#C8C8D4")).apply {
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setPadding(0, 0, 0, dp(12))
+            visibility = View.GONE
+            setOnClickListener {
+                synExpanded = !synExpanded
+                maxLines = if (synExpanded) 50 else 4
             }
-            val bg = ImageView(this@MainActivity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                alpha = 0.55f
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-            ImgLoader.load(scope, bg, heroUrl)
-            hf.addView(bg)
-            hf.addView(View(this@MainActivity).apply {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.parseColor("#66060608"), Color.parseColor("#B0060608"), Color.parseColor("#FF060608"))
-                )
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            })
-            hf.addView(pillBtn("← Back", false) { renderTab(activeTab) }.apply {
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
-                    leftMargin = dp(14); topMargin = dp(12)
-                }
-            })
-            val heroRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.BOTTOM
-                setPadding(dp(16), 0, dp(16), dp(14))
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-            }
-            val posterFrame = FrameLayout(this@MainActivity).apply {
-                background = roundedBg(Color.parseColor("#181822"), Color.parseColor("#363646"), 8)
-                clipToOutline = true
-                layoutParams = LinearLayout.LayoutParams(dp(86), dp(126)).apply { rightMargin = dp(14) }
-            }
-            val piv = ImageView(this@MainActivity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-            ImgLoader.load(scope, piv, item.poster.ifBlank { heroUrl })
-            posterFrame.addView(piv)
-            heroRow.addView(posterFrame)
+        }
+        body.addView(synTv)
 
-            val titleBox = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            titleBox.addView(txt(item.title, 20f, Color.WHITE, true).apply {
-                maxLines = 3
-                ellipsize = TextUtils.TruncateAt.END
-            })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(14)) }
+        actions.addView(pillBtn("▶ Play Now", true) {
+            val ep = if (currentItem.kind == "jw" && currentItem.type == "SHOW") currentSeasons.firstOrNull()?.episodes?.firstOrNull()
+            else if (currentItem.kind == "anime") currentAnimeEps.firstOrNull() else null
+            launchPlayer(currentItem, ep?.season ?: 1, ep?.number ?: 1, ep?.title ?: "", ep?.id ?: "", 0L)
+        }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) } })
+        val favBtn = pillBtn(if (store.isFavorite(currentItem)) "✓ Favorited" else "+ Favorite", false) {}
+        favBtn.setOnClickListener {
+            val added = store.toggleFavorite(currentItem)
+            favBtn.text = if (added) "✓ Favorited" else "+ Favorite"
+        }
+        actions.addView(favBtn)
+        body.addView(actions)
+
+        val extraMetaSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val episodesSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val castSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(extraMetaSlot)
+        body.addView(episodesSlot)
+        body.addView(castSlot)
+        col.addView(body)
+
+        fun bindHeader(item: MediaItem, rich: RichMeta = RichMeta()) {
+            titleTv.text = item.title
             val tele = buildString {
                 if (item.imdbScore > 0) append((if (item.kind == "anime") "★ " else "IMDb ★ ") + "${"%.1f".format(item.imdbScore)} · ")
                 if (item.tomatometer > 0) append("RT ${item.tomatometer}% · ")
@@ -676,48 +722,113 @@ class MainActivity : AppCompatActivity() {
                 if (rich.status.isNotBlank()) append("${rich.status} · ")
                 if (item.runtime > 0) append("${item.runtime}m")
             }.trimEnd(' ', '·')
-            if (tele.isNotBlank()) {
-                titleBox.addView(txt(tele, 11.5f, Color.parseColor("#C8C8D6")).apply { setPadding(0, dp(5), 0, 0) })
-            }
-            if (item.genres.isNotEmpty()) {
-                titleBox.addView(txt(item.genres.take(3).joinToString(" · "), 11f, Color.parseColor("#8F8FA0")).apply { setPadding(0, dp(3), 0, 0) })
-            }
-            heroRow.addView(titleBox)
-            hf.addView(heroRow)
-            col.addView(hf)
-
-            val body = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(6), dp(16), dp(24)) }
+            teleTv.text = tele
+            teleTv.visibility = if (tele.isNotBlank()) View.VISIBLE else View.GONE
+            genresTv.text = item.genres.take(3).joinToString(" · ")
+            genresTv.visibility = if (item.genres.isNotEmpty()) View.VISIBLE else View.GONE
             if (item.synopsis.isNotBlank()) {
-                var expanded = false
-                val syn = txt(item.synopsis, 13f, Color.parseColor("#C8C8D4")).apply {
-                    maxLines = 4
-                    ellipsize = TextUtils.TruncateAt.END
-                    setLineSpacing(dp(2).toFloat(), 1.0f)
-                    setPadding(0, 0, 0, dp(12))
-                }
-                syn.setOnClickListener {
-                    expanded = !expanded
-                    syn.maxLines = if (expanded) 50 else 4
-                }
-                body.addView(syn)
+                synTv.text = item.synopsis
+                synTv.visibility = View.VISIBLE
             }
+            val newHero = item.backdrop.takeIf { it.isNotBlank() && it != "null" }
+                ?: item.poster.takeIf { it.isNotBlank() && it != "null" } ?: ""
+            if (newHero.isNotBlank() && newHero != heroUrl0) ImgLoader.load(scope, bg, newHero)
+            if (item.poster.isNotBlank() && item.poster != initial.poster) ImgLoader.load(scope, piv, item.poster)
+        }
 
-            val actions = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(14)) }
-            actions.addView(pillBtn("▶ Play Now", true) {
-                val ep = if (item.kind == "jw" && item.type == "SHOW") seasons.firstOrNull()?.episodes?.firstOrNull()
-                else if (item.kind == "anime") animeEps.firstOrNull() else null
-                launchPlayer(item, ep?.season ?: 1, ep?.number ?: 1, ep?.title ?: "", ep?.id ?: "", 0L)
-            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) } })
-            val favBtn = pillBtn(if (store.isFavorite(item)) "✓ Favorited" else "+ Favorite", false) {}
-            favBtn.setOnClickListener {
-                val added = store.toggleFavorite(item)
-                favBtn.text = if (added) "✓ Favorited" else "+ Favorite"
+        fun bindEpisodes(item: MediaItem, seasons: List<SeasonItem>, animeEps: List<EpisodeItem>, failed: Boolean = false) {
+            episodesSlot.removeAllViews()
+            if (item.kind == "jw" && item.type == "SHOW") {
+                if (seasons.isNotEmpty()) {
+                    var selS = 0
+                    val epBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    fun renderEps() {
+                        epBox.removeAllViews()
+                        val eps = seasons[selS].episodes
+                        for (ep in eps) {
+                            val row = pillBtn("E${ep.number} · ${ep.title}", false) {
+                                launchPlayer(item, ep.season, ep.number, ep.title, ep.id, 0L)
+                            }.apply {
+                                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                            }
+                            epBox.addView(row)
+                        }
+                    }
+                    val sh = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(10)) }
+                    val sr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    val seasonBtns = mutableListOf<TextView>()
+                    seasons.forEachIndexed { idx, s ->
+                        val b = pillBtn("Season ${s.number}", idx == selS) {
+                            selS = idx
+                            seasonBtns.forEachIndexed { bi, btn ->
+                                val act = (bi == selS)
+                                btn.setTextColor(if (act) Color.parseColor("#050506") else Color.WHITE)
+                                btn.background = roundedBg(
+                                    if (act) Color.WHITE else Color.parseColor("#181820"),
+                                    if (act) null else Color.parseColor("#353542"),
+                                    7
+                                )
+                            }
+                            renderEps()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+                        }
+                        seasonBtns.add(b)
+                        sr.addView(b)
+                    }
+                    sh.addView(sr)
+                    episodesSlot.addView(txt("Seasons & Episodes", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
+                    episodesSlot.addView(sh)
+                    episodesSlot.addView(epBox)
+                    renderEps()
+                } else if (failed) {
+                    episodesSlot.addView(txt("Could not load episode list.", 13f, Color.parseColor("#9C9CA8")).apply { setPadding(0, dp(6), 0, dp(8)) })
+                    episodesSlot.addView(pillBtn("Retry Episodes", false) { openDetail(currentItem) })
+                }
+            } else if (item.kind == "anime") {
+                if (animeEps.isNotEmpty()) {
+                    episodesSlot.addView(txt("Episodes (${animeEps.size})", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
+                    val epCols = 5
+                    val shown = animeEps.take(60)
+                    var i = 0
+                    while (i < shown.size) {
+                        val row = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(7) }
+                        }
+                        for (c in 0 until epCols) {
+                            val idx = i + c
+                            if (idx < shown.size) {
+                                val ep = shown[idx]
+                                row.addView(pillBtn("${ep.number}", false) {
+                                    launchPlayer(item, 1, ep.number, ep.title, ep.id, 0L)
+                                }.apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                        if (c < epCols - 1) rightMargin = dp(7)
+                                    }
+                                })
+                            } else {
+                                row.addView(View(this).apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { if (c < epCols - 1) rightMargin = dp(7) }
+                                })
+                            }
+                        }
+                        episodesSlot.addView(row)
+                        i += epCols
+                    }
+                } else if (failed) {
+                    episodesSlot.addView(txt("Could not load anime episodes.", 13f, Color.parseColor("#9C9CA8")).apply { setPadding(0, dp(6), 0, dp(8)) })
+                    episodesSlot.addView(pillBtn("Retry Episodes", false) { openDetail(currentItem) })
+                }
             }
-            actions.addView(favBtn)
-            body.addView(actions)
+        }
 
+        fun bindRich(item: MediaItem, rich: RichMeta) {
+            bindHeader(item, rich)
+            extraMetaSlot.removeAllViews()
             if (rich.awards.isNotBlank()) {
-                body.addView(txt("Awards: ${rich.awards}", 12.5f, Color.parseColor("#F5D26A"), true).apply {
+                extraMetaSlot.addView(txt("Awards: ${rich.awards}", 12.5f, Color.parseColor("#F5D26A"), true).apply {
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                     background = roundedBg(Color.parseColor("#17171F"), Color.parseColor("#3A3A48"), 7)
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
@@ -731,91 +842,34 @@ class MainActivity : AppCompatActivity() {
                         append("Writers: ${rich.writers.take(3).joinToString(", ")}")
                     }
                 }
-                body.addView(txt(line, 12f, Color.parseColor("#B8B8C6")).apply { setPadding(0, 0, 0, dp(12)) })
+                extraMetaSlot.addView(txt(line, 12f, Color.parseColor("#B8B8C6")).apply { setPadding(0, 0, 0, dp(12)) })
             }
-
-            if (item.kind == "jw" && item.type == "SHOW" && seasons.isNotEmpty()) {
-                var selS = 0
-                val epBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-                fun renderEps() {
-                    epBox.removeAllViews()
-                    val eps = seasons[selS].episodes
-                    for (ep in eps) {
-                        val row = pillBtn("E${ep.number} · ${ep.title}", false) {
-                            launchPlayer(item, ep.season, ep.number, ep.title, ep.id, 0L)
-                        }.apply {
-                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                        }
-                        epBox.addView(row)
-                    }
-                }
-                val sh = HorizontalScrollView(this@MainActivity).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(10)) }
-                val sr = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-                seasons.forEachIndexed { idx, s ->
-                    sr.addView(pillBtn("Season ${s.number}", idx == selS) { selS = idx; renderEps() }.apply {
-                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
-                    })
-                }
-                sh.addView(sr); body.addView(txt("Seasons & Episodes", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
-                body.addView(sh); body.addView(epBox); renderEps()
-            } else if (item.kind == "anime" && animeEps.isNotEmpty()) {
-                body.addView(txt("Episodes (${animeEps.size})", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
-                val epCols = 5
-                val shown = animeEps.take(60)
-                var i = 0
-                while (i < shown.size) {
-                    val row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(7) }
-                    }
-                    for (c in 0 until epCols) {
-                        val idx = i + c
-                        if (idx < shown.size) {
-                            val ep = shown[idx]
-                            row.addView(pillBtn("${ep.number}", false) {
-                                launchPlayer(item, 1, ep.number, ep.title, ep.id, 0L)
-                            }.apply {
-                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                                    if (c < epCols - 1) rightMargin = dp(7)
-                                }
-                            })
-                        } else {
-                            row.addView(View(this@MainActivity).apply {
-                                layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { if (c < epCols - 1) rightMargin = dp(7) }
-                            })
-                        }
-                    }
-                    body.addView(row)
-                    i += epCols
-                }
-            }
-
+            castSlot.removeAllViews()
             if (rich.cast.isNotEmpty()) {
                 val hdrLabel = if (item.kind == "anime") "Characters (${rich.cast.size})" else "Cast & Crew (${rich.cast.size})"
-                body.addView(txt(hdrLabel, 17f, Color.WHITE, true).apply { setPadding(0, dp(14), 0, dp(8)) })
+                castSlot.addView(txt(hdrLabel, 17f, Color.WHITE, true).apply { setPadding(0, dp(14), 0, dp(8)) })
                 for (cm in rich.cast.take(18)) {
-                    val cr = LinearLayout(this@MainActivity).apply {
+                    val cr = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(8), dp(8), dp(12), dp(8))
                         background = roundedBg(Color.parseColor("#13131A"), Color.parseColor("#272732"), 8)
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
                     }
-                    val av = ImageView(this@MainActivity).apply {
+                    val av = ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
                         background = roundedBg(Color.parseColor("#252530"), null, 6)
                         layoutParams = LinearLayout.LayoutParams(dp(42), dp(52)).apply { rightMargin = dp(12) }
                     }
                     ImgLoader.load(scope, av, cm.imageUrl)
                     cr.addView(av)
-                    val ci = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                    val ci = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     ci.addView(txt(cm.name, 13.5f, Color.WHITE, true))
                     ci.addView(txt(cm.character.ifBlank { cm.role }, 11.5f, Color.parseColor("#9C9CA8")))
                     cr.addView(ci)
                     cr.setOnClickListener {
                         scope.launch {
-                            val (desc, bio) = KomaApi.fetchPersonBio(cm.name)
+                            val (desc, bio) = withTimeoutOrNull(8_000L) { KomaApi.fetchPersonBio(cm.name) } ?: ("" to "Bio lookup timed out.")
                             AlertDialog.Builder(this@MainActivity)
                                 .setTitle(cm.name)
                                 .setMessage((if (desc.isNotBlank()) "$desc\n\n" else "") + bio)
@@ -823,10 +877,92 @@ class MainActivity : AppCompatActivity() {
                                 .show()
                         }
                     }
-                    body.addView(cr)
+                    castSlot.addView(cr)
                 }
             }
-            col.addView(body)
+        }
+
+        // Paint what we already know at 0ms
+        bindHeader(currentItem)
+        if (currentSeasons.isNotEmpty() || currentAnimeEps.isNotEmpty()) {
+            bindEpisodes(currentItem, currentSeasons, currentAnimeEps)
+        } else if (currentItem.kind == "anime" || currentItem.type == "SHOW") {
+            episodesSlot.addView(txt("Loading episodes...", 13f, Color.parseColor("#888896")).apply { setPadding(0, dp(4), 0, dp(10)) })
+        }
+        castSlot.addView(txt(if (currentItem.kind == "anime") "Loading characters..." else "Loading cast...", 12.5f, Color.parseColor("#7E7E8C")).apply {
+            setPadding(0, dp(10), 0, dp(8))
+        })
+
+        // Fast-path autoPlay immediately if we already have tmdbId/episodes
+        var launchedAutoPlay = false
+        if (autoPlay && initial.kind == "jw" && initial.tmdbId.isNotBlank() && (initial.type != "SHOW" || currentSeasons.isNotEmpty())) {
+            val ep = if (initial.type == "SHOW") {
+                currentSeasons.find { it.number == targetSeason }?.episodes?.find { it.number == targetEp }
+                    ?: currentSeasons.firstOrNull()?.episodes?.firstOrNull()
+            } else null
+            launchedAutoPlay = true
+            launchPlayer(currentItem, ep?.season ?: targetSeason, ep?.number ?: targetEp, ep?.title ?: "", ep?.id ?: "", resumeMs)
+        }
+
+        // Progressive async loading — NEVER blocks UI on richMeta or stream pre-warming!
+        detailJob = scope.launch {
+            if (initial.kind == "jw") {
+                val (full, seas) = withTimeoutOrNull(10_000L) { KomaApi.fetchJwDetailsAndSeasons(initial.id) } ?: (null to emptyList())
+                if (full != null) currentItem = full
+                if (seas.isNotEmpty()) currentSeasons = seas
+                bindHeader(currentItem)
+                bindEpisodes(currentItem, currentSeasons, emptyList(), failed = (currentItem.type == "SHOW" && currentSeasons.isEmpty()))
+
+                if (autoPlay && !launchedAutoPlay) {
+                    val ep = if (currentItem.type == "SHOW") {
+                        currentSeasons.find { it.number == targetSeason }?.episodes?.find { it.number == targetEp }
+                            ?: currentSeasons.firstOrNull()?.episodes?.firstOrNull()
+                    } else null
+                    launchedAutoPlay = true
+                    launchPlayer(currentItem, ep?.season ?: targetSeason, ep?.number ?: targetEp, ep?.title ?: "", ep?.id ?: "", resumeMs)
+                }
+
+                // Launch VixSrc stream pre-warm INDEPENDENTLY on `scope` (never inside coroutineScope!)
+                if (!autoPlay && currentItem.tmdbId.isNotBlank()) {
+                    val s0 = currentSeasons.firstOrNull()?.number ?: 1
+                    val e0 = currentSeasons.firstOrNull()?.episodes?.firstOrNull()?.number ?: 1
+                    val pItem = currentItem
+                    prewarmJob = scope.launch {
+                        KomaApi.resolveCinemaStream(pItem.type, pItem.tmdbId, s0, e0, pItem.imdbId)
+                    }
+                }
+
+                // Load rich cast/awards/directors asynchronously (bounded to 10s max)
+                val rich = withTimeoutOrNull(10_000L) { KomaApi.fetchRichMeta(currentItem) } ?: RichMeta()
+                bindRich(currentItem, rich)
+            } else {
+                // Anime: run episodes AND AniList rich metadata independently in parallel so whichever finishes first updates immediately!
+                val epTask = async { withTimeoutOrNull(10_000L) { KomaApi.fetchAnimeEpisodes(initial.id) } ?: emptyList() }
+                val rmTask = async { withTimeoutOrNull(8_000L) { KomaApi.fetchAnimeRichMeta(initial.title) } ?: RichMeta() }
+
+                val eps = epTask.await()
+                if (eps.isNotEmpty()) currentAnimeEps = eps
+                bindEpisodes(currentItem, emptyList(), currentAnimeEps, failed = currentAnimeEps.isEmpty())
+
+                if (autoPlay && !launchedAutoPlay) {
+                    val ep = currentAnimeEps.find { it.number == targetEp } ?: currentAnimeEps.firstOrNull()
+                    launchedAutoPlay = true
+                    launchPlayer(currentItem, 1, ep?.number ?: targetEp, ep?.title ?: "", ep?.id ?: "", resumeMs)
+                }
+
+                val rich = rmTask.await()
+                val cleanBanner = rich.bannerUrl.takeIf { it.isNotBlank() && it != "null" } ?: ""
+                val cleanCover = rich.coverUrl.takeIf { it.isNotBlank() && it != "null" } ?: ""
+                currentItem = currentItem.copy(
+                    synopsis = rich.synopsis.ifBlank { currentItem.synopsis },
+                    poster = cleanCover.ifBlank { currentItem.poster },
+                    backdrop = cleanBanner.ifBlank { cleanCover.ifBlank { currentItem.poster } },
+                    imdbScore = if (rich.score > 0) rich.score else currentItem.imdbScore,
+                    year = if (rich.year > 0) rich.year else currentItem.year,
+                    genres = if (rich.genres.isNotEmpty()) rich.genres else currentItem.genres
+                )
+                bindRich(currentItem, rich)
+            }
         }
     }
 

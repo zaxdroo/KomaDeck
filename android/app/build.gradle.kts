@@ -11,8 +11,8 @@ android {
         applicationId = "com.komadeck.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
         buildConfigField("String", "GH_REPO", "\"zaxslikesu456-ship-it/KomaDeck\"")
     }
 

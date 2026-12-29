@@ -62,9 +62,11 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class PlayerActivity : AppCompatActivity() {
     companion object {
@@ -113,6 +115,7 @@ class PlayerActivity : AppCompatActivity() {
     private var didSeekResume = false
     private var retriedNoSubs = false
     private var prewarmedNextEp = false
+    private var loadJob: Job? = null
     private var videoAspect = Rational(16, 9)
     private var activePickerDialog: Dialog? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -863,20 +866,43 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun loadAndPlay() {
+        loadJob?.cancel()
         statusText?.visibility = View.VISIBLE
         statusText?.text = "Loading stream..."
-        scope.launch {
-            var st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum, imdbId)
-            else KomaApi.resolveAnimeStream(epId, audioType)
+        statusText?.setOnClickListener(null)
+        loadJob = scope.launch {
+            // If launched quickly before detail finished, resolve missing IDs cleanly (bounded timeout)
+            if (kind == "jw" && tmdbId.isBlank() && itemId.isNotBlank()) {
+                val (full, seas) = withTimeoutOrNull(10_000L) { KomaApi.fetchJwDetailsAndSeasons(itemId) } ?: (null to emptyList())
+                if (full != null) {
+                    if (full.tmdbId.isNotBlank()) tmdbId = full.tmdbId
+                    if (full.imdbId.isNotBlank()) imdbId = full.imdbId
+                }
+                if (seas.isNotEmpty() && seasons.isEmpty()) { seasons = seas; updateEpisodePickers() }
+            } else if (kind == "anime" && epId.isBlank() && itemId.isNotBlank()) {
+                val eps = withTimeoutOrNull(10_000L) { KomaApi.fetchAnimeEpisodes(itemId) } ?: emptyList()
+                if (eps.isNotEmpty()) {
+                    animeEpisodes = eps
+                    val match = eps.find { it.number == epNum } ?: eps.first()
+                    epId = match.id; epNum = match.number; epTitle = match.title
+                    updateEpisodePickers()
+                }
+            }
+
+            var st = withTimeoutOrNull(18_000L) {
+                if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum, imdbId)
+                else KomaApi.resolveAnimeStream(epId, audioType)
+            } ?: StreamInfo(error = "Stream request timed out.")
 
             if (!st.ok && kind == "jw" && title.isNotBlank()) {
                 statusText?.text = "Checking backup anime server..."
-                val fb = KomaApi.resolveAnimeStreamByTitle(title, epNum, "sub")
-                if (fb.ok) { st = fb; audioType = "sub"; audioBtn?.text = "SUB" }
+                val fb = withTimeoutOrNull(12_000L) { KomaApi.resolveAnimeStreamByTitle(title, epNum, "sub") }
+                if (fb != null && fb.ok) { st = fb; audioType = "sub"; audioBtn?.text = "SUB" }
             }
 
             if (!st.ok) {
-                statusText?.text = st.error.ifBlank { "Stream unavailable." }
+                statusText?.text = (st.error.ifBlank { "Stream unavailable." }) + "\n\nTap here to retry"
+                statusText?.setOnClickListener { loadAndPlay() }
                 setControlsVisible(true)
                 handler.removeCallbacks(autoHideRunnable)
                 return@launch

@@ -126,11 +126,20 @@ object KomaApi {
             maxRequestsPerHost = 16
         })
         .connectionPool(ConnectionPool(16, 3, TimeUnit.MINUTES))
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .retryOnConnectionFailure(true)
         .build()
+
+    private val downloadClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile private var zanixToken: String = ""
     @Volatile private var zanixCookie: String = ""
@@ -138,6 +147,8 @@ object KomaApi {
 
     private data class CachedStream(val info: StreamInfo, val expiresAt: Long)
     private val streamCache = java.util.concurrent.ConcurrentHashMap<String, CachedStream>()
+    val detailsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<MediaItem, List<SeasonItem>>>()
+    val richMetaCache = java.util.concurrent.ConcurrentHashMap<String, RichMeta>()
     val seasonsCache = java.util.concurrent.ConcurrentHashMap<String, List<SeasonItem>>()
     val animeEpsCache = java.util.concurrent.ConcurrentHashMap<String, List<EpisodeItem>>()
 
@@ -291,6 +302,7 @@ object KomaApi {
 
     suspend fun fetchJwDetailsAndSeasons(id: String): Pair<MediaItem?, List<SeasonItem>> =
         withContext(Dispatchers.IO) {
+            detailsCache[id]?.let { return@withContext it }
             val payload = JSONObject().put(
                 "query",
                 """query(${"$"}id: ID!, ${"$"}c: Country!, ${"$"}l: Language!) {
@@ -349,6 +361,7 @@ object KomaApi {
                 }
                 seasons.sortBy { it.number }
                 if (seasons.isNotEmpty()) seasonsCache[id] = seasons
+                detailsCache[id] = m to seasons
                 m to seasons
             } catch (_: Exception) {
                 null to emptyList()
@@ -356,6 +369,9 @@ object KomaApi {
         }
 
     suspend fun fetchRichMeta(m: MediaItem): RichMeta = withContext(Dispatchers.IO) {
+        val cacheKey = "jw:${m.id}"
+        richMetaCache[cacheKey]?.let { return@withContext it }
+
         val castMap = linkedMapOf<String, CastMember>()
         var awards = ""
         val directors = mutableListOf<String>()
@@ -374,111 +390,149 @@ object KomaApi {
             }
         }
 
-        if (m.type == "SHOW" && m.imdbId.isNotBlank()) {
-            val (c1, b1) = httpGet("https://api.tvmaze.com/lookup/shows?imdb=${enc(m.imdbId)}")
-            if (c1 in 200..299 && b1.isNotBlank()) {
-                val tvId = try { JSONObject(b1).optInt("id", 0) } catch (_: Exception) { 0 }
-                if (tvId > 0) {
+        // Run TVMaze, JustWatch credits, and Cinemeta IN PARALLEL with tight timeouts!
+        coroutineScope {
+            val tvMazeD = async {
+                withTimeoutOrNull(5500L) {
+                    if (m.type != "SHOW" || m.imdbId.isBlank()) return@withTimeoutOrNull null
+                    val (c1, b1) = httpGet("https://api.tvmaze.com/lookup/shows?imdb=${enc(m.imdbId)}")
+                    if (c1 !in 200..299 || b1.isBlank()) return@withTimeoutOrNull null
+                    val tvId = try { JSONObject(b1).optInt("id", 0) } catch (_: Exception) { 0 }
+                    if (tvId <= 0) return@withTimeoutOrNull null
                     val (c2, b2) = httpGet("https://api.tvmaze.com/shows/$tvId?embed[]=cast")
-                    if (c2 in 200..299 && b2.isNotBlank()) {
-                        try {
-                            val d = JSONObject(b2)
-                            status = d.optString("status", "")
-                            network = d.optJSONObject("network")?.optString("name", "")
-                                ?: d.optJSONObject("webChannel")?.optString("name", "") ?: ""
-                            val ca = d.optJSONObject("_embedded")?.optJSONArray("cast")
-                            if (ca != null) {
-                                for (i in 0 until ca.length()) {
-                                    val ce = ca.optJSONObject(i) ?: continue
-                                    val person = ce.optJSONObject("person") ?: continue
-                                    var img = person.optJSONObject("image")?.optString("medium", "") ?: ""
-                                    if (img.startsWith("http://")) img = "https://" + img.substring(7)
-                                    upsert(
-                                        person.optString("name", ""),
-                                        ce.optJSONObject("character")?.optString("name", "") ?: "",
-                                        "ACTOR",
-                                        img
-                                    )
+                    if (c2 !in 200..299 || b2.isBlank()) return@withTimeoutOrNull null
+                    try {
+                        val d = JSONObject(b2)
+                        val st = d.str("status")
+                        val nw = d.optJSONObject("network")?.str("name")
+                            ?.ifBlank { d.optJSONObject("webChannel")?.str("name") ?: "" }
+                            ?: d.optJSONObject("webChannel")?.str("name") ?: ""
+                        val list = mutableListOf<CastMember>()
+                        val ca = d.optJSONObject("_embedded")?.optJSONArray("cast")
+                        if (ca != null) {
+                            for (i in 0 until ca.length()) {
+                                val ce = ca.optJSONObject(i) ?: continue
+                                val person = ce.optJSONObject("person") ?: continue
+                                var img = person.optJSONObject("image")?.str("medium") ?: ""
+                                if (img.startsWith("http://")) img = "https://" + img.substring(7)
+                                val nm = person.str("name")
+                                if (nm.isNotBlank()) {
+                                    list.add(CastMember(nm, ce.optJSONObject("character")?.str("name") ?: "", "ACTOR", img))
                                 }
                             }
-                        } catch (_: Exception) {}
-                    }
+                        }
+                        Triple(st, nw, list)
+                    } catch (_: Exception) { null }
+                }
+            }
+
+            val jwCredsD = async {
+                withTimeoutOrNull(5500L) {
+                    if (m.kind != "jw" || m.id.isBlank()) return@withTimeoutOrNull null
+                    val payload = JSONObject().put(
+                        "query",
+                        """query(${"$"}id: ID!, ${"$"}c: Country!, ${"$"}l: Language!) {
+                            node(id: ${"$"}id) { ... on MovieOrShow { content(country: ${"$"}c, language: ${"$"}l) {
+                              credits { role name characterName } } } } }"""
+                    ).put("variables", JSONObject().put("id", m.id).put("c", "US").put("l", "en"))
+                    val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
+                    if (code !in 200..299 || body.isBlank()) return@withTimeoutOrNull null
+                    val dirs = mutableListOf<String>()
+                    val wrs = mutableListOf<String>()
+                    val cs = mutableListOf<CastMember>()
+                    try {
+                        val cr = JSONObject(body).optJSONObject("data")?.optJSONObject("node")
+                            ?.optJSONObject("content")?.optJSONArray("credits")
+                        if (cr != null) {
+                            for (i in 0 until cr.length()) {
+                                val o = cr.optJSONObject(i) ?: continue
+                                val role = o.str("role")
+                                val name = o.str("name")
+                                when (role) {
+                                    "DIRECTOR" -> if (name.isNotBlank() && !dirs.contains(name)) dirs.add(name)
+                                    "WRITER" -> if (name.isNotBlank() && !wrs.contains(name)) wrs.add(name)
+                                    else -> if (name.isNotBlank() && cs.size < 24) cs.add(CastMember(name, o.str("characterName"), role, ""))
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    Triple(dirs, wrs, cs)
+                }
+            }
+
+            val cinemetaD = async {
+                withTimeoutOrNull(5000L) {
+                    if (m.imdbId.isBlank()) return@withTimeoutOrNull null
+                    val kind = if (m.type == "SHOW") "series" else "movie"
+                    val (code, body) = httpGet("https://v3-cinemeta.strem.io/meta/$kind/${enc(m.imdbId)}.json")
+                    if (code !in 200..299 || body.isBlank()) return@withTimeoutOrNull null
+                    var aw = ""
+                    val dirs = mutableListOf<String>()
+                    val wrs = mutableListOf<String>()
+                    try {
+                        val meta = JSONObject(body).optJSONObject("meta")
+                        if (meta != null) {
+                            aw = meta.str("awards")
+                            val da = meta.optJSONArray("director")
+                            if (da != null) for (i in 0 until da.length()) {
+                                val d = da.optString(i)
+                                if (d.isNotBlank() && d != "null" && !dirs.contains(d)) dirs.add(d)
+                            }
+                            val wa = meta.optJSONArray("writer")
+                            if (wa != null) for (i in 0 until wa.length()) {
+                                val w = wa.optString(i)
+                                if (w.isNotBlank() && w != "null" && !wrs.contains(w)) wrs.add(w)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    Triple(aw, dirs, wrs)
+                }
+            }
+
+            tvMazeD.await()?.let { (st, nw, list) ->
+                if (st.isNotBlank()) status = st
+                if (nw.isNotBlank()) network = nw
+                list.forEach { upsert(it.name, it.character, it.role, it.imageUrl) }
+            }
+            jwCredsD.await()?.let { (dirs, wrs, cs) ->
+                dirs.forEach { if (!directors.contains(it)) directors.add(it) }
+                wrs.forEach { if (!writers.contains(it)) writers.add(it) }
+                cs.forEach { if (castMap.size < 24) upsert(it.name, it.character, it.role, it.imageUrl) }
+            }
+            cinemetaD.await()?.let { (aw, dirs, wrs) ->
+                if (aw.isNotBlank()) awards = aw
+                dirs.forEach { if (!directors.contains(it)) directors.add(it) }
+                wrs.forEach { if (!writers.contains(it)) writers.add(it) }
+            }
+        }
+
+        // Batch Wikipedia portraits for top cast lacking images (hard 3.5s budget)
+        val missing = castMap.values.filter { it.imageUrl.isBlank() }.take(16).map { it.name }
+        if (missing.isNotEmpty()) {
+            withTimeoutOrNull(3500L) {
+                val wu = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(missing.joinToString("|"))}&prop=pageimages&pithumbsize=240&redirects=1&format=json"
+                val (wc, wb) = httpGet(wu, mapOf("User-Agent" to "KomaDeck/${BuildConfig.VERSION_NAME} (Android)"))
+                if (wc in 200..299 && wb.isNotBlank()) {
+                    try {
+                        val pages = JSONObject(wb).optJSONObject("query")?.optJSONObject("pages")
+                        if (pages != null) {
+                            val keys = pages.keys()
+                            while (keys.hasNext()) {
+                                val pg = pages.optJSONObject(keys.next()) ?: continue
+                                val pt = pg.optString("title", "").lowercase()
+                                val src = pg.optJSONObject("thumbnail")?.optString("source", "") ?: ""
+                                if (pt.isNotBlank() && src.isNotBlank()) castMap[pt]?.let { if (it.imageUrl.isBlank()) it.imageUrl = src }
+                            }
+                        }
+                    } catch (_: Exception) {}
                 }
             }
         }
-
-        if (m.kind == "jw" && m.id.isNotBlank()) {
-            val payload = JSONObject().put(
-                "query",
-                """query(${"$"}id: ID!, ${"$"}c: Country!, ${"$"}l: Language!) {
-                    node(id: ${"$"}id) { ... on MovieOrShow { content(country: ${"$"}c, language: ${"$"}l) {
-                      credits { role name characterName } } } } }"""
-            ).put("variables", JSONObject().put("id", m.id).put("c", "US").put("l", "en"))
-            val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
-            if (code in 200..299 && body.isNotBlank()) {
-                try {
-                    val cr = JSONObject(body).optJSONObject("data")?.optJSONObject("node")
-                        ?.optJSONObject("content")?.optJSONArray("credits")
-                    if (cr != null) {
-                        for (i in 0 until cr.length()) {
-                            val o = cr.optJSONObject(i) ?: continue
-                            val role = o.optString("role", "")
-                            val name = o.optString("name", "")
-                            when (role) {
-                                "DIRECTOR" -> if (name.isNotBlank() && !directors.contains(name)) directors.add(name)
-                                "WRITER" -> if (name.isNotBlank() && !writers.contains(name)) writers.add(name)
-                                else -> if (castMap.size < 24) upsert(name, o.optString("characterName", ""), role, "")
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
+        val res = RichMeta(awards, directors, writers, network, status, castMap.values.take(24))
+        if (res.cast.isNotEmpty() || res.awards.isNotBlank() || res.directors.isNotEmpty()) {
+            richMetaCache[cacheKey] = res
         }
-
-        if (m.imdbId.isNotBlank()) {
-            val kind = if (m.type == "SHOW") "series" else "movie"
-            val (code, body) = httpGet("https://v3-cinemeta.strem.io/meta/$kind/${enc(m.imdbId)}.json")
-            if (code in 200..299 && body.isNotBlank()) {
-                try {
-                    val meta = JSONObject(body).optJSONObject("meta")
-                    if (meta != null) {
-                        awards = meta.optString("awards", "")
-                        val da = meta.optJSONArray("director")
-                        if (da != null) for (i in 0 until da.length()) {
-                            val d = da.optString(i)
-                            if (d.isNotBlank() && !directors.contains(d)) directors.add(d)
-                        }
-                        val wa = meta.optJSONArray("writer")
-                        if (wa != null) for (i in 0 until wa.length()) {
-                            val w = wa.optString(i)
-                            if (w.isNotBlank() && !writers.contains(w)) writers.add(w)
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        // Batch Wikipedia portraits for top cast lacking images
-        val missing = castMap.values.filter { it.imageUrl.isBlank() }.take(16).map { it.name }
-        if (missing.isNotEmpty()) {
-            val wu = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(missing.joinToString("|"))}&prop=pageimages&pithumbsize=240&redirects=1&format=json"
-            val (wc, wb) = httpGet(wu, mapOf("User-Agent" to "KomaDeck/${BuildConfig.VERSION_NAME} (Android)"))
-            if (wc in 200..299 && wb.isNotBlank()) {
-                try {
-                    val pages = JSONObject(wb).optJSONObject("query")?.optJSONObject("pages")
-                    if (pages != null) {
-                        val keys = pages.keys()
-                        while (keys.hasNext()) {
-                            val pg = pages.optJSONObject(keys.next()) ?: continue
-                            val pt = pg.optString("title", "").lowercase()
-                            val src = pg.optJSONObject("thumbnail")?.optString("source", "") ?: ""
-                            if (pt.isNotBlank() && src.isNotBlank()) castMap[pt]?.let { if (it.imageUrl.isBlank()) it.imageUrl = src }
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-        RichMeta(awards, directors, writers, network, status, castMap.values.take(24))
+        res
     }
 
     suspend fun fetchPersonBio(name: String): Pair<String, String> = withContext(Dispatchers.IO) {
@@ -740,6 +794,8 @@ object KomaApi {
     }
 
     suspend fun fetchAnimeRichMeta(title: String): RichMeta = withContext(Dispatchers.IO) {
+        val cacheKey = "anime:${title.lowercase()}"
+        richMetaCache[cacheKey]?.let { return@withContext it }
         val q = """query(${"$"}s: String) {
             Media(search: ${"$"}s, type: ANIME) {
               title { romaji english }
@@ -754,7 +810,7 @@ object KomaApi {
             }
         }"""
         val payload = JSONObject().put("query", q).put("variables", JSONObject().put("s", title))
-        val (code, body) = httpPostJson("https://graphql.anilist.co", payload.toString())
+        val (code, body) = withTimeoutOrNull(6500L) { httpPostJson("https://graphql.anilist.co", payload.toString()) } ?: (0 to "")
         if (code !in 200..299 || body.isBlank()) return@withContext RichMeta()
         return@withContext try {
             val m = JSONObject(body).optJSONObject("data")?.optJSONObject("Media") ?: return@withContext RichMeta()
@@ -783,7 +839,7 @@ object KomaApi {
                     if (nm.isNotBlank()) chars.add(CastMember(nm, ed.str("role"), "CHARACTER", im))
                 }
             }
-            RichMeta(
+            val res = RichMeta(
                 network = studio,
                 status = status,
                 cast = chars,
@@ -795,6 +851,8 @@ object KomaApi {
                 genres = genres,
                 episodeCount = eps
             )
+            richMetaCache[cacheKey] = res
+            res
         } catch (_: Exception) {
             RichMeta()
         }
@@ -807,6 +865,7 @@ object KomaApi {
     }
 
     suspend fun fetchAnimeEpisodes(slug: String): List<EpisodeItem> = withContext(Dispatchers.IO) {
+        animeEpsCache[slug]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
         val numId = slug.substringAfterLast('-').takeIf { it.all(Char::isDigit) } ?: slug
         val body = zanixAjax("/ajax/episodes?id=${enc(numId)}")
         if (body.isBlank()) return@withContext emptyList()
@@ -1036,7 +1095,7 @@ object KomaApi {
             val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
             val dest = File(dir, "KomaDeck-update.apk")
             val req = Request.Builder().url(url).header("User-Agent", "KomaDeck/${BuildConfig.VERSION_NAME}").build()
-            httpClient.newCall(req).execute().use { resp ->
+            downloadClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext "Download HTTP ${resp.code}"
                 val total = resp.body?.contentLength()?.takeIf { it > 0 } ?: expectedSize
                 val input = resp.body?.byteStream() ?: return@withContext "Empty response"
