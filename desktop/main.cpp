@@ -535,6 +535,8 @@ struct App {
             int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
             SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mw, mh,
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+            win_w = static_cast<float>(mw);
+            win_h = static_cast<float>(mh);
             is_os_fullscreen = true;
         } else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, saved_style ? saved_style : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN));
@@ -544,9 +546,15 @@ struct App {
             }
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            win_w = static_cast<float>(std::max<LONG>(1, cr.right));
+            win_h = static_cast<float>(std::max<LONG>(1, cr.bottom));
             is_os_fullscreen = false;
         }
         position_ffplay();
+        if (playing && active_stream.ok() && view == View::Watch) {
+            launch_ffplay(active_stream, play_pos_sec, true);
+        }
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
@@ -621,7 +629,8 @@ struct App {
         }).detach();
     }
 
-    void stop_ffplay(bool save_progress = true) {
+    std::string active_proxy_url;
+    void stop_ffplay(bool save_progress = true, bool keep_proxy = false) {
         if (ff_pi.hProcess && save_progress && play_pos_sec >= 2.0) {
             kd::ProgressItem pi;
             pi.anime_id = (detail_item.kind == "jw") ? ("jw:" + detail_item.id) : detail_item.id;
@@ -672,9 +681,12 @@ struct App {
         playing = false;
         paused = false;
         player_popup.clear();
-        hls_proxy.stop();
+        if (!keep_proxy) {
+            hls_proxy.stop();
+            active_proxy_url.clear();
+        }
         if (is_os_fullscreen && view != View::Watch) set_fullscreen(false);
-        else fullscreen = false;
+        else if (!keep_proxy) fullscreen = false;
         if (!temp_sub_path.empty()) {
             DeleteFileW(kd::to_wide(temp_sub_path).c_str());
             temp_sub_path.clear();
@@ -707,9 +719,9 @@ struct App {
         PostMessageW(ff_hwnd, WM_KEYUP, vk, 0);
     }
 
-    void launch_ffplay(const kd::StreamInfo& st, double start_sec) {
+    void launch_ffplay(const kd::StreamInfo& st, double start_sec, bool reuse_proxy = false) {
         bool keep_full = fullscreen;
-        stop_ffplay(false);
+        stop_ffplay(false, reuse_proxy);
         fullscreen = keep_full;
         active_stream = st;
         play_pos_sec = std::max(0.0, start_sec);
@@ -775,12 +787,16 @@ struct App {
             af_arg = L" -af \"" + kd::to_wide(ab) + L"\"";
         }
 
-        // Start parallel prefetching HLS loopback proxy for selected quality & audio
+        // Start or reuse parallel prefetching HLS loopback proxy
         std::string play_url = st.hls_url;
-        std::string sel_m3u8 = kd::build_selected_m3u8(st, prefs.quality, detail_item.kind == "jw" ? prefs.audio_lang : "eng");
-        if (!sel_m3u8.empty()) {
-            std::string lb = hls_proxy.start(sel_m3u8, st.referer, st.origin);
-            if (!lb.empty()) play_url = lb;
+        if (reuse_proxy && !active_proxy_url.empty()) {
+            play_url = active_proxy_url;
+        } else {
+            std::string sel_m3u8 = kd::build_selected_m3u8(st, prefs.quality, detail_item.kind == "jw" ? prefs.audio_lang : "eng");
+            if (!sel_m3u8.empty()) {
+                std::string lb = hls_proxy.start(sel_m3u8, st.referer, st.origin);
+                if (!lb.empty()) { play_url = lb; active_proxy_url = lb; }
+            }
         }
 
         std::wstring hdrs = L"Referer: " + kd::to_wide(st.referer) + L"\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n";
