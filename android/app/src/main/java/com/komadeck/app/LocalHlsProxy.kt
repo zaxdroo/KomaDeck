@@ -23,9 +23,9 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class LocalHlsProxy {
     companion object {
-        private const val MAX_SEGS = 10
-        private const val MAX_BYTES = 12 * 1024 * 1024
-        private const val PREFETCH_AHEAD = 5
+        private const val MAX_SEGS = 14
+        private const val MAX_BYTES = 16 * 1024 * 1024
+        private const val PREFETCH_AHEAD = 7
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
@@ -35,7 +35,7 @@ class LocalHlsProxy {
     private val running = AtomicBoolean(false)
     private var acceptExec = Executors.newSingleThreadExecutor()
     private var clientExec = Executors.newCachedThreadPool()
-    private var prefetchExec = Executors.newFixedThreadPool(4)
+    private var prefetchExec = Executors.newFixedThreadPool(6)
 
     private var baseUrl = ""
     private var referer = ""
@@ -66,8 +66,10 @@ class LocalHlsProxy {
             running.set(true)
             acceptExec = Executors.newSingleThreadExecutor()
             clientExec = Executors.newCachedThreadPool()
-            prefetchExec = Executors.newFixedThreadPool(4)
+            prefetchExec = Executors.newFixedThreadPool(6)
             acceptExec.execute { acceptLoop(srv) }
+            // Immediately pre-warm video + English audio sub-playlists, AES-128 key, and first segments in parallel!
+            prewarmMaster(masterM3u8)
             "http://127.0.0.1:$port/master.m3u8"
         } catch (_: Exception) {
             stop()
@@ -162,12 +164,35 @@ class LocalHlsProxy {
         }
     }
 
+    private fun prewarmMaster(raw: String) {
+        val uriRe = Regex("""URI="([^"]+)"""")
+        val subUrls = mutableListOf<String>()
+        var engAudio: String? = null
+        for (rawLine in raw.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-MEDIA:TYPE=AUDIO") &&
+                (line.contains("LANGUAGE=\"en", true) || line.contains("NAME=\"English", true))) {
+                uriRe.find(line)?.groupValues?.get(1)?.let { engAudio = resolveUrl(baseUrl, it) }
+            } else if (!line.startsWith("#")) {
+                subUrls.add(resolveUrl(baseUrl, line))
+            }
+        }
+        // Pre-warm English audio + first & highest video sub-playlists (which also pre-warm enc.key + seg[0..4]!)
+        engAudio?.let { u -> runCatching { prefetchExec.execute { fetchSub(u) } } }
+        subUrls.firstOrNull()?.let { u -> runCatching { prefetchExec.execute { fetchSub(u) } } }
+        if (subUrls.size > 1) {
+            subUrls.lastOrNull()?.let { u -> runCatching { prefetchExec.execute { fetchSub(u) } } }
+        }
+    }
+
     private fun fetchSub(absUrl: String): String? {
         subCache[absUrl]?.let { return it }
         val bytes = httpBytes(absUrl) ?: return null
         val text = String(bytes, Charsets.UTF_8)
         val plId = nextPlId.getAndIncrement()
         val segs = mutableListOf<String>()
+        var firstKeyUrl: String? = null
         val sb = StringBuilder()
         val uriRe = Regex("""URI="([^"]+)"""")
         for (rawLine in text.lines()) {
@@ -177,6 +202,7 @@ class LocalHlsProxy {
                 val m = if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP")) uriRe.find(line) else null
                 if (m != null) {
                     val abs = resolveUrl(absUrl, m.groupValues[1])
+                    if (line.startsWith("#EXT-X-KEY") && firstKeyUrl == null) firstKeyUrl = abs
                     val repl = if (line.startsWith("#EXT-X-KEY")) localKey(abs) else localSeg(abs, plId, -1)
                     sb.append(uriRe.replace(line, "URI=\"$repl\"")).append('\n')
                 } else {
@@ -192,7 +218,8 @@ class LocalHlsProxy {
         playlists[plId] = segs
         val rewritten = sb.toString()
         subCache[absUrl] = rewritten
-        // Kick off immediate prefetch of the first 4 segments right as the playlist loads!
+        // Immediately warm the AES-128 decryption key + first segments in parallel!
+        firstKeyUrl?.let { ku -> runCatching { prefetchExec.execute { fetchKey(ku) } } }
         scheduleAhead(plId, -1)
         return rewritten
     }

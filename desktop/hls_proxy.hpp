@@ -25,10 +25,10 @@ namespace kd {
  */
 class ParallelHlsProxy {
 public:
-    static constexpr size_t MAX_CACHED_SEGS = 12;
-    static constexpr size_t MAX_CACHE_BYTES = 16 * 1024 * 1024;
-    static constexpr int PREFETCH_AHEAD = 6;
-    static constexpr int WORKER_COUNT = 5;
+    static constexpr size_t MAX_CACHED_SEGS = 16;
+    static constexpr size_t MAX_CACHE_BYTES = 20 * 1024 * 1024;
+    static constexpr int PREFETCH_AHEAD = 8;
+    static constexpr int WORKER_COUNT = 8;
 
     ~ParallelHlsProxy() { stop(); }
 
@@ -77,6 +77,8 @@ public:
             prefetch_workers.emplace_back([this]() { prefetch_loop(); });
         }
         accept_thr = std::thread([this]() { accept_loop(); });
+        // Pre-warm sub-playlists + AES key + initial segments before ffplay finishes spawning!
+        prewarm_master(master_m3u8_body);
         return "http://127.0.0.1:" + std::to_string(port) + "/master.m3u8";
     }
 
@@ -234,6 +236,35 @@ private:
         return out;
     }
 
+    void prewarm_master(const std::string& m3u8) {
+        std::istringstream iss(m3u8);
+        std::string line;
+        std::regex uri_re(R"re(URI="([^"]+)")re");
+        std::vector<std::string> targets;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line[0] == '#') {
+                std::smatch m;
+                if (line.find("TYPE=AUDIO") != std::string::npos && std::regex_search(line, m, uri_re)) {
+                    targets.push_back(resolve_url(base_referer, m[1].str()));
+                }
+            } else {
+                targets.push_back(resolve_url(base_referer, line));
+            }
+        }
+        for (const auto& u : targets) {
+            active_clients.fetch_add(1);
+            std::thread([this, u]() {
+                if (running) fetch_and_rewrite_sub(u);
+                if (active_clients.fetch_sub(1) == 1) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    client_cv.notify_all();
+                }
+            }).detach();
+        }
+    }
+
     std::string fetch_and_rewrite_sub(const std::string& abs_url) {
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -254,6 +285,7 @@ private:
             pl_id = next_pl_id++;
         }
 
+        std::string first_key_url;
         while (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
@@ -263,6 +295,7 @@ private:
                     std::regex_search(line, m, uri_re)) {
                     std::string ku = resolve_url(abs_url, m[1].str());
                     if (line.rfind("#EXT-X-KEY", 0) == 0) {
+                        if (first_key_url.empty()) first_key_url = ku;
                         out += std::regex_replace(line, uri_re, "URI=\"" + local_key_url(ku) + "\"") + "\n";
                     } else {
                         out += std::regex_replace(line, uri_re, "URI=\"" + local_seg_url(ku, pl_id, -1) + "\"") + "\n";
@@ -282,6 +315,8 @@ private:
             playlists[pl_id] = std::move(segs);
             sub_cache[abs_url] = out;
         }
+        if (!first_key_url.empty()) fetch_key(first_key_url);
+        schedule_ahead(pl_id, -1);
         return out;
     }
 
@@ -324,7 +359,7 @@ private:
     }
 
     void schedule_ahead(int pl_id, int cur_idx) {
-        if (pl_id <= 0 || cur_idx < 0) return;
+        if (pl_id <= 0 || cur_idx < -1) return;
         std::lock_guard<std::mutex> lk(mtx);
         auto pit = playlists.find(pl_id);
         if (pit == playlists.end()) return;

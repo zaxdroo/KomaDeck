@@ -776,7 +776,7 @@ struct App {
                 if (!vf_chain.empty()) vf_chain += ",";
                 vf_chain += "subtitles='" + kd::to_utf8(esc_ffplay_filter_path(temp_sub_path)) +
                     "':force_style='FontName=Segoe UI,FontSize=" + std::to_string(std::max(12, prefs.sub_size)) +
-                    ",PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H99000000,BorderStyle=3,Outline=1,MarginV=24'";
+                    ",PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=42'";
             }
         }
         std::wstring vf_arg = vf_chain.empty() ? L"" : (L" -vf \"" + kd::to_wide(vf_chain) + L"\"");

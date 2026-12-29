@@ -11,6 +11,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -120,9 +121,13 @@ object KomaApi {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        })
+        .connectionPool(ConnectionPool(16, 3, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .retryOnConnectionFailure(true)
         .build()
@@ -537,9 +542,9 @@ object KomaApi {
             streamCache[cacheKey]?.let { if (it.expiresAt > now) return@withContext it.info }
 
             coroutineScope {
-                // Run sub.vdrk.site AND OpenSubtitles v3 (12-16 languages!) in parallel with VixSrc
+                // Run sub.vdrk.site & OpenSubtitles v3 in parallel — tight 1200ms budget so subtitles NEVER stall video!
                 val subDeferred = async {
-                    withTimeoutOrNull(3200L) {
+                    withTimeoutOrNull(1200L) {
                         val list = mutableListOf<SubtitleOption>()
                         val seenLang = mutableSetOf<String>()
                         val vdrkD = async {

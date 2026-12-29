@@ -11,7 +11,7 @@
 
 namespace kd {
 
-inline constexpr const char* APP_VERSION = "1.0.6";
+inline constexpr const char* APP_VERSION = "1.0.7";
 inline constexpr const char* GH_REPO     = "zaxslikesu456-ship-it/KomaDeck";
 
 struct UpdateInfo {

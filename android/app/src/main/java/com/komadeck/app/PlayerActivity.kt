@@ -57,6 +57,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +112,7 @@ class PlayerActivity : AppCompatActivity() {
     private var audioPickedOnce = false
     private var didSeekResume = false
     private var retriedNoSubs = false
+    private var prewarmedNextEp = false
     private var videoAspect = Rational(16, 9)
     private var activePickerDialog: Dialog? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -166,6 +168,15 @@ class PlayerActivity : AppCompatActivity() {
                     skipIntroBtn?.visibility = View.GONE
                 }
                 if (p.isPlaying && pos > 2000L) saveCurrentProgress()
+                // Pre-warm next episode in the background once 60s into playback so Next Episode is instant!
+                if (!prewarmedNextEp && kind == "jw" && type == "SHOW" && pos > 60_000L && seasons.isNotEmpty()) {
+                    prewarmedNextEp = true
+                    val eps = seasons.find { it.number == seasonNum }?.episodes
+                    val nextEp = eps?.firstOrNull { it.number == epNum + 1 }
+                    if (nextEp != null && tmdbId.isNotBlank()) {
+                        scope.launch { KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, nextEp.number, imdbId) }
+                    }
+                }
             }
             handler.postDelayed(this, 500L)
         }
@@ -370,16 +381,21 @@ class PlayerActivity : AppCompatActivity() {
             useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             runCatching {
-                subtitleView?.setStyle(
-                    CaptionStyleCompat(
-                        Color.WHITE,
-                        Color.parseColor("#99000000"),
-                        Color.TRANSPARENT,
-                        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                        Color.BLACK,
-                        Typeface.DEFAULT_BOLD
+                subtitleView?.apply {
+                    setApplyEmbeddedStyles(false)
+                    setApplyEmbeddedFontSizes(false)
+                    setBottomPaddingFraction(0.14f)
+                    setStyle(
+                        CaptionStyleCompat(
+                            Color.WHITE,
+                            Color.TRANSPARENT,
+                            Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            Color.parseColor("#E6000000"),
+                            Typeface.DEFAULT_BOLD
+                        )
                     )
-                )
+                }
                 applyCaptionSize()
             }
             setOnClickListener { setControlsVisible(!controlsVisible) }
@@ -878,6 +894,7 @@ class PlayerActivity : AppCompatActivity() {
         audioPickedOnce = false
         didSeekResume = false
         retriedNoSubs = false
+        prewarmedNextEp = false
 
         val playUrl = if (st.masterM3u8.isNotBlank()) {
             hlsProxy.start(st.masterM3u8, st.hlsUrl, st.referer, st.origin) ?: st.hlsUrl
@@ -896,13 +913,19 @@ class PlayerActivity : AppCompatActivity() {
             )
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 600, 1_500)
+            .setBufferDurationsMs(15_000, 65_000, 350, 1_200)
             .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        // Start fast on lower bitrate segment in Auto mode, then scale up seamlessly to 720p/1080p!
+        val bwMeter = DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(1_400_000L)
             .build()
 
         val exo = try {
             ExoPlayer.Builder(this)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+                .setBandwidthMeter(bwMeter)
                 .setLoadControl(loadControl)
                 .build()
         } catch (e: Exception) {
