@@ -84,7 +84,7 @@ data class RichMeta(
     val episodeCount: Int = 0
 )
 
-data class SubtitleOption(val label: String, val url: String)
+data class SubtitleOption(val label: String, val url: String, val mime: String = "", val lang: String = "")
 
 data class StreamInfo(
     val hlsUrl: String = "",
@@ -491,31 +491,111 @@ object KomaApi {
         "" to "No biography summary found."
     }
 
-    suspend fun resolveCinemaStream(type: String, tmdbId: String, season: Int, ep: Int): StreamInfo =
+    private fun langLabel(code: String): String = when (code.lowercase()) {
+        "eng", "en" -> "English"
+        "spa", "es" -> "Spanish"
+        "fra", "fre", "fr" -> "French"
+        "deu", "ger", "de" -> "German"
+        "ita", "it" -> "Italian"
+        "por", "pt" -> "Portuguese"
+        "pob" -> "Portuguese (BR)"
+        "jpn", "ja" -> "Japanese"
+        "kor", "ko" -> "Korean"
+        "zho", "chi", "zh" -> "Chinese"
+        "rus", "ru" -> "Russian"
+        "ara", "ar" -> "Arabic"
+        "hin", "hi" -> "Hindi"
+        "tur", "tr" -> "Turkish"
+        "pol", "pl" -> "Polish"
+        "nld", "dut", "nl" -> "Dutch"
+        "swe", "sv" -> "Swedish"
+        "fin", "fi" -> "Finnish"
+        "dan", "da" -> "Danish"
+        "nor", "no" -> "Norwegian"
+        "bul", "bg" -> "Bulgarian"
+        "ell", "gre", "el" -> "Greek"
+        "srp", "sr" -> "Serbian"
+        "hrv", "hr" -> "Croatian"
+        "ces", "cze", "cs" -> "Czech"
+        "hun", "hu" -> "Hungarian"
+        "ron", "rum", "ro" -> "Romanian"
+        "ukr", "uk" -> "Ukrainian"
+        "vie", "vi" -> "Vietnamese"
+        "tha", "th" -> "Thai"
+        "ind", "id" -> "Indonesian"
+        "heb", "he" -> "Hebrew"
+        "est", "et" -> "Estonian"
+        "fas", "per", "fa" -> "Persian"
+        else -> code.uppercase()
+    }
+
+    suspend fun resolveCinemaStream(type: String, tmdbId: String, season: Int, ep: Int, imdbId: String = ""): StreamInfo =
         withContext(Dispatchers.IO) {
             if (tmdbId.isBlank()) return@withContext StreamInfo(error = "No TMDB ID available.")
-            val cacheKey = "jw:$type:$tmdbId:$season:$ep"
+            val cacheKey = "jw:$type:$tmdbId:$season:$ep:$imdbId"
             val now = System.currentTimeMillis()
             streamCache[cacheKey]?.let { if (it.expiresAt > now) return@withContext it.info }
 
             coroutineScope {
-                // Start subtitles fetch IN PARALLEL with VixSrc lookup (capped at 2.6s so it never stalls playback!)
+                // Run sub.vdrk.site AND OpenSubtitles v3 (12-16 languages!) in parallel with VixSrc
                 val subDeferred = async {
-                    withTimeoutOrNull(2600L) {
+                    withTimeoutOrNull(3200L) {
                         val list = mutableListOf<SubtitleOption>()
-                        val subApi = if (type == "SHOW") "https://sub.vdrk.site/v2/tv/$tmdbId/$season/$ep"
-                        else "https://sub.vdrk.site/v2/movie/$tmdbId"
-                        val (sc, sb) = httpGet(subApi, mapOf("Referer" to "https://vidrock.net/"))
-                        if (sc in 200..299 && sb.isNotBlank()) {
-                            try {
-                                val arr = JSONArray(sb)
-                                for (i in 0 until arr.length()) {
-                                    val o = arr.optJSONObject(i) ?: continue
-                                    val f = o.str("file")
-                                    if (f.isNotBlank()) list.add(SubtitleOption(o.str("label", "Subtitles"), f))
-                                }
-                            } catch (_: Exception) {}
+                        val seenLang = mutableSetOf<String>()
+                        val vdrkD = async {
+                            val out = mutableListOf<SubtitleOption>()
+                            val subApi = if (type == "SHOW") "https://sub.vdrk.site/v2/tv/$tmdbId/$season/$ep"
+                            else "https://sub.vdrk.site/v2/movie/$tmdbId"
+                            val (sc, sb) = httpGet(subApi, mapOf("Referer" to "https://vidrock.net/"))
+                            if (sc in 200..299 && sb.isNotBlank()) {
+                                try {
+                                    val arr = JSONArray(sb)
+                                    for (i in 0 until arr.length()) {
+                                        val o = arr.optJSONObject(i) ?: continue
+                                        val f = o.str("file")
+                                        val lbl = o.str("label", "Subtitles")
+                                        if (f.isNotBlank()) {
+                                            val mime = if (f.contains(".srt", true)) "application/x-subrip" else "text/vtt"
+                                            out.add(SubtitleOption(lbl, f, mime, if (lbl.lowercase().startsWith("english")) "en" else lbl.take(3).lowercase()))
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            out
                         }
+                        val osD = async {
+                            val out = mutableListOf<SubtitleOption>()
+                            if (imdbId.isNotBlank()) {
+                                val osUrl = if (type == "SHOW") "https://opensubtitles-v3.strem.io/subtitles/series/${enc(imdbId)}:$season:$ep.json"
+                                else "https://opensubtitles-v3.strem.io/subtitles/movie/${enc(imdbId)}.json"
+                                val (oc, ob) = httpGet(osUrl)
+                                if (oc in 200..299 && ob.isNotBlank()) {
+                                    try {
+                                        val arr = JSONObject(ob).optJSONArray("subtitles")
+                                        if (arr != null) {
+                                            val osSeen = mutableSetOf<String>()
+                                            for (i in 0 until arr.length()) {
+                                                val o = arr.optJSONObject(i) ?: continue
+                                                val code = o.str("lang")
+                                                val u = o.str("url")
+                                                if (code.isBlank() || u.isBlank() || !osSeen.add(code)) continue
+                                                val lbl = langLabel(code)
+                                                out.add(SubtitleOption(lbl, u, "application/x-subrip", if (code == "eng") "en" else code))
+                                            }
+                                        }
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            out
+                        }
+                        for (s in vdrkD.await()) {
+                            if (seenLang.add(s.label.lowercase())) list.add(s)
+                        }
+                        for (s in osD.await()) {
+                            if (seenLang.add(s.label.lowercase())) list.add(s)
+                        }
+                        // Sort English first, then alphabetical
+                        list.sortWith(compareByDescending<SubtitleOption> { it.label.lowercase().startsWith("english") }.thenBy { it.label })
                         list
                     } ?: emptyList()
                 }

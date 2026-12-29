@@ -584,7 +584,7 @@ class MainActivity : AppCompatActivity() {
                     if (!autoPlay && item.tmdbId.isNotBlank()) {
                         val s0 = seasons.firstOrNull()?.number ?: 1
                         val e0 = seasons.firstOrNull()?.episodes?.firstOrNull()?.number ?: 1
-                        launch { KomaApi.resolveCinemaStream(item.type, item.tmdbId, s0, e0) }
+                        launch { KomaApi.resolveCinemaStream(item.type, item.tmdbId, s0, e0, item.imdbId) }
                     }
                     rich = KomaApi.fetchRichMeta(item)
                 } else {
@@ -839,6 +839,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("title", m.title)
                 putExtra("poster", m.poster)
                 putExtra("tmdbId", m.tmdbId)
+                putExtra("imdbId", m.imdbId)
                 putExtra("season", season)
                 putExtra("episode", ep)
                 putExtra("epTitle", epTitle)

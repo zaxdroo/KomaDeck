@@ -827,22 +827,47 @@ inline void parse_master_tracks(const std::string& m3u8, StreamInfo& info) {
     });
 }
 
-inline StreamInfo resolve_cinema_stream(const std::string& type, const std::string& tmdb_id, int season, int ep, bool want_sub = true) {
+inline std::string sub_lang_name(const std::string& code) {
+    std::string c = to_lower(code);
+    if (c == "eng" || c == "en") return "English";
+    if (c == "spa" || c == "es") return "Spanish";
+    if (c == "fra" || c == "fre" || c == "fr") return "French";
+    if (c == "deu" || c == "ger" || c == "de") return "German";
+    if (c == "ita" || c == "it") return "Italian";
+    if (c == "por" || c == "pt") return "Portuguese";
+    if (c == "pob") return "Portuguese (BR)";
+    if (c == "jpn" || c == "ja") return "Japanese";
+    if (c == "kor" || c == "ko") return "Korean";
+    if (c == "zho" || c == "chi" || c == "zh") return "Chinese";
+    if (c == "rus" || c == "ru") return "Russian";
+    if (c == "ara" || c == "ar") return "Arabic";
+    if (c == "tur" || c == "tr") return "Turkish";
+    if (c == "pol" || c == "pl") return "Polish";
+    if (c == "bul" || c == "bg") return "Bulgarian";
+    if (c == "ell" || c == "gre" || c == "el") return "Greek";
+    if (c == "srp" || c == "sr") return "Serbian";
+    if (c == "swe" || c == "sv") return "Swedish";
+    if (c == "fin" || c == "fi") return "Finnish";
+    if (c == "dan" || c == "da") return "Danish";
+    return code;
+}
+
+inline StreamInfo resolve_cinema_stream(const std::string& type, const std::string& tmdb_id, int season, int ep, bool want_sub = true, const std::string& imdb_id = "") {
     StreamInfo info;
     info.provider = "VixSrc";
     if (tmdb_id.empty()) { info.error = "No TMDB ID available for this title."; return info; }
 
     static std::mutex cache_mtx;
     static std::map<std::string, std::pair<StreamInfo, int64_t>> stream_cache;
-    std::string ckey = type + ":" + tmdb_id + ":" + std::to_string(season) + ":" + std::to_string(ep);
+    std::string ckey = type + ":" + tmdb_id + ":" + std::to_string(season) + ":" + std::to_string(ep) + ":" + imdb_id;
     {
         std::lock_guard<std::mutex> lk(cache_mtx);
         auto it = stream_cache.find(ckey);
         if (it != stream_cache.end() && it->second.second > now_ms()) return it->second.first;
     }
 
-    // Fetch subtitles in parallel with VixSrc API/embed lookup to cut startup latency!
-    std::future<HttpResponse> sub_fut;
+    // Fetch sub.vdrk.site & OpenSubtitles v3 in parallel with VixSrc lookup!
+    std::future<HttpResponse> sub_fut, os_fut;
     if (want_sub) {
         std::string sub_api = (type == "SHOW")
             ? ("https://sub.vdrk.site/v2/tv/" + tmdb_id + "/" + std::to_string(season) + "/" + std::to_string(ep))
@@ -850,6 +875,14 @@ inline StreamInfo resolve_cinema_stream(const std::string& type, const std::stri
         sub_fut = std::async(std::launch::async, [sub_api]() {
             return http_request("GET", sub_api, "Referer: https://vidrock.net/\r\n", "", 2 * 1024 * 1024, 3000);
         });
+        if (!imdb_id.empty()) {
+            std::string os_url = (type == "SHOW")
+                ? ("https://opensubtitles-v3.strem.io/subtitles/series/" + url_encode(imdb_id) + ":" + std::to_string(season) + ":" + std::to_string(ep) + ".json")
+                : ("https://opensubtitles-v3.strem.io/subtitles/movie/" + url_encode(imdb_id) + ".json");
+            os_fut = std::async(std::launch::async, [os_url]() {
+                return http_request("GET", os_url, "", "", 2 * 1024 * 1024, 3200);
+            });
+        }
     }
 
     std::string api_url = (type == "SHOW")
@@ -894,25 +927,44 @@ inline StreamInfo resolve_cinema_stream(const std::string& type, const std::stri
         info.filtered_m3u8 = build_selected_m3u8(info, "auto", "eng");
     }
 
-    if (want_sub && sub_fut.valid()) {
-        auto rs = sub_fut.get();
-        if (rs.ok()) {
-            Json sarr = Json::parse(rs.body);
-            for (const auto& item : sarr.arr) {
-                std::string lbl = item.at("label").as_str();
-                std::string f = item.at("file").as_str();
-                if (!f.empty()) {
-                    info.subtitles.push_back({ lbl.empty() ? "Subtitles" : lbl, f });
-                    if (info.sub_url.empty() && to_lower(lbl).find("english") == 0) {
-                        info.sub_url = f;
-                        info.sub_label = lbl;
+    if (want_sub) {
+        std::set<std::string> seen_sub;
+        if (sub_fut.valid()) {
+            auto rs = sub_fut.get();
+            if (rs.ok()) {
+                Json sarr = Json::parse(rs.body);
+                for (const auto& item : sarr.arr) {
+                    std::string lbl = item.at("label").as_str();
+                    std::string f = item.at("file").as_str();
+                    if (!f.empty() && seen_sub.insert(to_lower(lbl)).second) {
+                        info.subtitles.push_back({ lbl.empty() ? "Subtitles" : lbl, f });
+                        if (info.sub_url.empty() && to_lower(lbl).find("english") == 0) {
+                            info.sub_url = f; info.sub_label = lbl;
+                        }
                     }
                 }
             }
-            if (info.sub_url.empty() && !info.subtitles.empty()) {
-                info.sub_url = info.subtitles[0].url;
-                info.sub_label = info.subtitles[0].label;
+        }
+        if (os_fut.valid()) {
+            auto ro = os_fut.get();
+            if (ro.ok()) {
+                Json oj = Json::parse(ro.body);
+                for (const auto& item : oj.at("subtitles").arr) {
+                    std::string code = item.at("lang").as_str();
+                    std::string f = item.at("url").as_str();
+                    std::string lbl = sub_lang_name(code);
+                    if (!f.empty() && seen_sub.insert(to_lower(lbl)).second) {
+                        info.subtitles.push_back({ lbl, f });
+                        if (info.sub_url.empty() && lbl == "English") {
+                            info.sub_url = f; info.sub_label = lbl;
+                        }
+                    }
+                }
             }
+        }
+        if (info.sub_url.empty() && !info.subtitles.empty()) {
+            info.sub_url = info.subtitles[0].url;
+            info.sub_label = info.subtitles[0].label;
         }
     }
     if (info.ok()) {

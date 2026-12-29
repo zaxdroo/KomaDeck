@@ -889,7 +889,7 @@ struct App {
         int my_gen = ++data_gen;
         std::thread([this, my_gen, item, season_num, ep_num, ep_id, audio, start_sec]() {
             kd::StreamInfo st = (item.kind == "jw")
-                ? kd::resolve_cinema_stream(item.type, item.tmdb_id, season_num, ep_num, true)
+                ? kd::resolve_cinema_stream(item.type, item.tmdb_id, season_num, ep_num, true, item.imdb_id)
                 : kd::resolve_anime_stream(ep_id, audio == "dub" ? "dub" : "sub");
             post_main([this, my_gen, st, start_sec]() {
                 if (my_gen != data_gen.load() || view != View::Watch) return;
@@ -950,10 +950,10 @@ struct App {
                     if (auto_play) start_playback(-1.0);
                     else if (detail_item.kind == "jw" && !detail_item.tmdb_id.empty()) {
                         // Pre-warm first episode / movie stream in background so Play Now is instant!
-                        std::string ty = detail_item.type, tid = detail_item.tmdb_id;
+                        std::string ty = detail_item.type, tid = detail_item.tmdb_id, iid = detail_item.imdb_id;
                         int s0 = detail_seasons.empty() ? 1 : detail_seasons[0].number;
                         int e0 = (detail_seasons.empty() || detail_seasons[0].episodes.empty()) ? 1 : detail_seasons[0].episodes[0].number;
-                        std::thread([ty, tid, s0, e0]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true); }).detach();
+                        std::thread([ty, tid, s0, e0, iid]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true, iid); }).detach();
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 });
@@ -971,10 +971,10 @@ struct App {
                     if (auto_play) start_playback(-1.0);
                     else if (detail_item.kind == "jw" && !detail_item.tmdb_id.empty()) {
                         // Pre-warm first episode / movie stream in background so Play Now is instant!
-                        std::string ty = detail_item.type, tid = detail_item.tmdb_id;
+                        std::string ty = detail_item.type, tid = detail_item.tmdb_id, iid = detail_item.imdb_id;
                         int s0 = detail_seasons.empty() ? 1 : detail_seasons[0].number;
                         int e0 = (detail_seasons.empty() || detail_seasons[0].episodes.empty()) ? 1 : detail_seasons[0].episodes[0].number;
-                        std::thread([ty, tid, s0, e0]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true); }).detach();
+                        std::thread([ty, tid, s0, e0, iid]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true, iid); }).detach();
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 });

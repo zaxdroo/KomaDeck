@@ -116,28 +116,26 @@ class LocalHlsProxy {
     private fun rewriteMaster(raw: String): String {
         val sb = StringBuilder()
         val uriRe = Regex("""URI="([^"]+)"""")
-        val subAttrRe = Regex(""",SUBTITLES="[^"]*"""")
         for (rawLine in raw.lines()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
-            if (line.startsWith("#EXT-X-MEDIA:TYPE=SUBTITLES")) {
-                // Drop upstream subtitle renditions (10+ extra playlist fetches!) — we sideload VTT cleanly
-                continue
-            }
             if (line.startsWith("#")) {
                 var ln = line
-                if (ln.startsWith("#EXT-X-STREAM-INF:")) {
-                    ln = subAttrRe.replace(ln, "")
-                } else if (ln.contains("TYPE=AUDIO")) {
+                if (ln.contains("TYPE=AUDIO") || ln.contains("TYPE=SUBTITLES")) {
                     val m = uriRe.find(ln)
                     if (m != null) {
                         val abs = resolveUrl(baseUrl, m.groupValues[1])
                         ln = uriRe.replace(ln, "URI=\"${localSub(abs)}\"")
                     }
-                    // Prefer English audio as DEFAULT=YES so ExoPlayer starts on English immediately
-                    if (ln.contains("LANGUAGE=\"en", ignoreCase = true) || ln.contains("NAME=\"English", ignoreCase = true)) {
-                        ln = ln.replace("DEFAULT=NO", "DEFAULT=YES").replace("AUTOSELECT=NO", "AUTOSELECT=YES")
+                    if (ln.contains("TYPE=AUDIO")) {
+                        // Prefer English audio as DEFAULT=YES so ExoPlayer starts on English immediately
+                        if (ln.contains("LANGUAGE=\"en", ignoreCase = true) || ln.contains("NAME=\"English", ignoreCase = true)) {
+                            ln = ln.replace("DEFAULT=NO", "DEFAULT=YES").replace("AUTOSELECT=NO", "AUTOSELECT=YES")
+                        } else {
+                            ln = ln.replace("DEFAULT=YES", "DEFAULT=NO").replace("AUTOSELECT=YES", "AUTOSELECT=NO")
+                        }
                     } else {
+                        // Leave subtitle tracks non-default unless selected (zero startup fetch overhead!)
                         ln = ln.replace("DEFAULT=YES", "DEFAULT=NO").replace("AUTOSELECT=YES", "AUTOSELECT=NO")
                     }
                 }

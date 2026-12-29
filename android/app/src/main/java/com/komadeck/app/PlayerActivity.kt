@@ -121,6 +121,7 @@ class PlayerActivity : AppCompatActivity() {
     private var title = ""
     private var poster = ""
     private var tmdbId = ""
+    private var imdbId = ""
     private var seasonNum = 1
     private var epNum = 1
     private var epTitle = ""
@@ -190,6 +191,7 @@ class PlayerActivity : AppCompatActivity() {
         title = intent.getStringExtra("title") ?: ""
         poster = intent.getStringExtra("poster") ?: ""
         tmdbId = intent.getStringExtra("tmdbId") ?: ""
+        imdbId = intent.getStringExtra("imdbId") ?: ""
         seasonNum = intent.getIntExtra("season", 1)
         epNum = intent.getIntExtra("episode", 1)
         epTitle = intent.getStringExtra("epTitle") ?: ""
@@ -728,9 +730,10 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun ensureCatalogForPickers() {
-        if (kind == "jw" && type == "SHOW" && seasons.isEmpty() && itemId.isNotBlank()) {
+        if (kind == "jw" && (imdbId.isBlank() || (type == "SHOW" && seasons.isEmpty())) && itemId.isNotBlank()) {
             scope.launch {
-                val (_, seas) = KomaApi.fetchJwDetailsAndSeasons(itemId)
+                val (full, seas) = KomaApi.fetchJwDetailsAndSeasons(itemId)
+                if (imdbId.isBlank() && full != null && full.imdbId.isNotBlank()) imdbId = full.imdbId
                 if (seas.isNotEmpty()) { seasons = seas; updateEpisodePickers() }
             }
         } else if (kind == "anime" && animeEpisodes.isEmpty() && itemId.isNotBlank()) {
@@ -847,7 +850,7 @@ class PlayerActivity : AppCompatActivity() {
         statusText?.visibility = View.VISIBLE
         statusText?.text = "Loading stream..."
         scope.launch {
-            var st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum)
+            var st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum, imdbId)
             else KomaApi.resolveAnimeStream(epId, audioType)
 
             if (!st.ok && kind == "jw" && title.isNotBlank()) {
@@ -924,11 +927,17 @@ class PlayerActivity : AppCompatActivity() {
             try {
                 if (s.url.isBlank()) return@mapNotNull null
                 val isEng = s.label.lowercase().startsWith("english")
+                val mime = when {
+                    s.mime.isNotBlank() -> s.mime
+                    s.url.contains(".srt", true) || s.url.contains("strem.io", true) -> MimeTypes.APPLICATION_SUBRIP
+                    else -> MimeTypes.TEXT_VTT
+                }
+                val lang = s.lang.ifBlank { if (isEng) "en" else s.label.take(3).lowercase() }
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
-                    .setMimeType(if (s.url.contains(".srt", ignoreCase = true)) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT)
-                    .setLanguage(if (isEng) "en" else s.label.take(3).lowercase())
+                    .setMimeType(mime)
+                    .setLanguage(lang)
                     .setLabel(s.label)
-                    .setSelectionFlags(if (isEng) C.SELECTION_FLAG_DEFAULT else 0)
+                    .setSelectionFlags(if (isEng && store.subsEnabled) C.SELECTION_FLAG_DEFAULT else 0)
                     .build()
             } catch (_: Exception) { null }
         }
@@ -1093,15 +1102,22 @@ class PlayerActivity : AppCompatActivity() {
             "Caption Size · Large (24sp)" to (store.subSizeSp == 24f)
         )
         val textTracks = mutableListOf<Pair<String, Pair<Tracks.Group, Int>>>()
+        val seenLabels = mutableSetOf<String>()
         player?.currentTracks?.groups?.forEach { g ->
             if (g.type == C.TRACK_TYPE_TEXT) {
                 for (i in 0 until g.length) {
                     val fmt = g.getTrackFormat(i)
-                    val lbl = fmt.label ?: fmt.language?.uppercase() ?: "Sub ${i + 1}"
-                    textTracks.add(lbl to (g to i))
-                    rows.add(lbl to (store.subsEnabled && g.isTrackSelected(i)))
+                    val lbl = fmt.label?.takeIf { it.isNotBlank() } ?: fmt.language?.uppercase() ?: "Sub ${i + 1}"
+                    if (seenLabels.add(lbl.lowercase())) {
+                        textTracks.add(lbl to (g to i))
+                        rows.add(lbl to (store.subsEnabled && g.isTrackSelected(i)))
+                    }
                 }
             }
+        }
+        // Fallback: if ExoPlayer hasn't finished parsing track groups yet, also hint available tracks
+        if (textTracks.isEmpty() && currentStream.subtitles.isNotEmpty()) {
+            rows.add("(${currentStream.subtitles.size} tracks loading...)" to false)
         }
         showDarkPicker("Subtitles & Size", rows) { which ->
             when (which) {
@@ -1114,7 +1130,9 @@ class PlayerActivity : AppCompatActivity() {
                 2 -> { store.subSizeSp = 18f; applyCaptionSize() }
                 3 -> { store.subSizeSp = 24f; applyCaptionSize() }
                 else -> {
-                    val (_, pair) = textTracks[which - 4]
+                    val idx = which - 4
+                    if (idx < 0 || idx >= textTracks.size) return@showDarkPicker
+                    val (_, pair) = textTracks[idx]
                     store.subsEnabled = true
                     ccBtn?.text = "CC"
                     player?.let {
