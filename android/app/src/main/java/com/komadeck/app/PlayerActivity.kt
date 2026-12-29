@@ -2,6 +2,7 @@ package com.komadeck.app
 
 import android.app.AlertDialog
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -9,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -17,9 +19,11 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -48,10 +52,15 @@ class PlayerActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var store: KomaStore
     private lateinit var playerView: PlayerView
+    private lateinit var controlsOverlay: LinearLayout
+    private lateinit var seekBar: SeekBar
+    private lateinit var timeText: TextView
+    private lateinit var playPauseBtn: TextView
     private var player: ExoPlayer? = null
     private var currentStream: StreamInfo = StreamInfo()
     private var isFullscreen = true
-    private var currentSubLabel = "English"
+    private var controlsVisible = false
+    private var userSeeking = false
     private var audioType = "sub"
     private var audioPickedOnce = false
     private var didSeekResume = false
@@ -77,11 +86,23 @@ class PlayerActivity : AppCompatActivity() {
     private var epId = ""
     private var startMs = 0L
 
+    private val autoHideRunnable = Runnable {
+        if (player?.isPlaying == true && !userSeeking) setControlsVisible(false)
+    }
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             val p = player
             if (p != null) {
-                val sec = p.currentPosition / 1000.0
+                val pos = p.currentPosition.coerceAtLeast(0L)
+                val dur = p.duration.takeIf { it > 0 } ?: 0L
+                val sec = pos / 1000.0
+                if (!userSeeking && dur > 0) {
+                    seekBar.max = (dur / 1000L).toInt().coerceAtLeast(1)
+                    seekBar.progress = (pos / 1000L).toInt().coerceIn(0, seekBar.max)
+                }
+                timeText.text = if (dur > 0) "${fmtMs(pos)} / ${fmtMs(dur)}" else fmtMs(pos)
+                playPauseBtn.text = if (p.isPlaying) "❚❚" else "▶"
                 if (currentStream.introEnd > currentStream.introStart &&
                     sec >= currentStream.introStart && sec <= currentStream.introEnd
                 ) {
@@ -89,9 +110,9 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     skipIntroBtn?.visibility = View.GONE
                 }
-                if (p.isPlaying && p.currentPosition > 2000L) saveCurrentProgress()
+                if (p.isPlaying && pos > 2000L) saveCurrentProgress()
             }
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 500L)
         }
     }
 
@@ -122,11 +143,16 @@ class PlayerActivity : AppCompatActivity() {
         audioType = intent.getStringExtra("audioType") ?: (if (kind == "jw") "eng" else "sub")
         startMs = intent.getLongExtra("startMs", 0L)
 
-        // Build UI FIRST before touching WindowInsetsController (prevents API 35/36 NPE!)
         buildUi()
         runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
         window.decorView.post { runCatching { applySystemBars(true) } }
         loadAndPlay()
+    }
+
+    private fun fmtMs(ms: Long): String {
+        val s = (ms / 1000L).coerceAtLeast(0L)
+        val h = s / 3600L; val m = (s % 3600L) / 60L; val r = s % 60L
+        return if (h > 0) "$h:${"%02d".format(m)}:${"%02d".format(r)}" else "$m:${"%02d".format(r)}"
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -136,21 +162,37 @@ class PlayerActivity : AppCompatActivity() {
     private fun pill(text: String, primary: Boolean = false, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             this.text = text
-            setTextColor(if (primary) Color.BLACK else Color.WHITE)
+            setTextColor(if (primary) Color.parseColor("#050506") else Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             background = GradientDrawable().apply {
-                cornerRadius = dp(6).toFloat()
-                setColor(if (primary) Color.WHITE else Color.parseColor("#CC16161E"))
-                if (!primary) setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+                cornerRadius = dp(7).toFloat()
+                setColor(if (primary) Color.WHITE else Color.parseColor("#D9181822"))
+                if (!primary) setStroke(dp(1), Color.parseColor("#44FFFFFF"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { rightMargin = dp(8) }
-            setOnClickListener { onClick() }
+            setOnClickListener {
+                scheduleAutoHide()
+                onClick()
+            }
         }
+    }
+
+    private fun setControlsVisible(show: Boolean) {
+        controlsVisible = show
+        controlsOverlay.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) scheduleAutoHide()
+        else handler.removeCallbacks(autoHideRunnable)
+    }
+
+    private fun scheduleAutoHide() {
+        handler.removeCallbacks(autoHideRunnable)
+        handler.postDelayed(autoHideRunnable, 3600L)
     }
 
     private fun buildUi() {
@@ -158,9 +200,8 @@ class PlayerActivity : AppCompatActivity() {
 
         playerView = PlayerView(this).apply {
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            useController = true
-            controllerAutoShow = true
-            controllerShowTimeoutMs = 4000
+            // Use ONLY our sleek unified bottom overlay — no permanent top bar!
+            useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             runCatching {
                 subtitleView?.setStyle(
@@ -175,51 +216,9 @@ class PlayerActivity : AppCompatActivity() {
                 )
                 applyCaptionSize()
             }
+            setOnClickListener { setControlsVisible(!controlsVisible) }
         }
         root.addView(playerView)
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(24), dp(14), dp(24), dp(10))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT)
-            )
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
-        }
-        topBar.addView(pill("← Back") { finish() })
-        val hdr = TextView(this).apply {
-            text = if (kind == "jw" && type == "SHOW") "$title · S$seasonNum E$epNum"
-            else if (kind == "anime") "$title · EP $epNum" else title
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
-        }
-        topBar.addView(hdr)
-        skipIntroBtn = pill("Skip Intro", primary = true) {
-            if (currentStream.introEnd > 0) player?.seekTo((currentStream.introEnd * 1000).toLong())
-        }.apply { visibility = View.GONE }
-        topBar.addView(skipIntroBtn)
-
-        val toolsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-        val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        qualityBtn = pill(if (store.qualityPref == "auto") "Auto ▾" else "${store.qualityPref} ▾") { showQualityDialog() }
-        audioBtn = pill(if (kind == "anime") (if (audioType == "dub") "DUB ▾" else "SUB ▾") else "Audio ▾") { showAudioDialog() }
-        ccBtn = pill(if (store.subsEnabled) "CC:On ▾" else "CC:Off ▾") { showSubtitleDialog() }
-        speedBtn = pill("${store.speedPref}x ▾") { showSpeedDialog() }
-        fullBtn = pill(if (isFullscreen) "Exit Full" else "Full") { toggleFullscreen() }
-        tools.addView(qualityBtn)
-        tools.addView(audioBtn)
-        tools.addView(ccBtn)
-        tools.addView(speedBtn)
-        tools.addView(fullBtn)
-        toolsScroll.addView(tools)
-        topBar.addView(toolsScroll)
-        root.addView(topBar)
 
         statusText = TextView(this).apply {
             text = "Resolving stream..."
@@ -230,6 +229,123 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
+        // Single tap-to-toggle BOTTOM control overlay (hidden automatically during playback!)
+        controlsOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(20), dp(26), dp(20), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.parseColor("#EE000000"), Color.parseColor("#B8000000"), Color.TRANSPARENT)
+            )
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            setOnClickListener { scheduleAutoHide() }
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(controlsOverlay) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
+            v.setPadding(dp(20) + bars.left, dp(24), dp(20) + bars.right, dp(12) + bars.bottom)
+            insets
+        }
+
+        // Row 1: Title + Episode · Skip Intro · Time
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(4))
+        }
+        val hdr = TextView(this).apply {
+            text = if (kind == "jw" && type == "SHOW") "$title · S$seasonNum E$epNum"
+            else if (kind == "anime") "$title · EP $epNum" else title
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+        }
+        skipIntroBtn = pill("Skip Intro", primary = true) {
+            if (currentStream.introEnd > 0) player?.seekTo((currentStream.introEnd * 1000).toLong())
+        }.apply { visibility = View.GONE }
+        timeText = TextView(this).apply {
+            text = "0:00"
+            setTextColor(Color.parseColor("#DCDCE6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+        }
+        row1.addView(hdr)
+        row1.addView(skipIntroBtn)
+        row1.addView(timeText)
+        controlsOverlay.addView(row1)
+
+        // Row 2: Full-width SeekBar
+        seekBar = SeekBar(this).apply {
+            progressTintList = ColorStateList.valueOf(Color.WHITE)
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = player?.duration?.takeIf { it > 0 } ?: 0L
+                        timeText.text = "${fmtMs(progress * 1000L)} / ${fmtMs(dur)}"
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    userSeeking = true
+                    handler.removeCallbacks(autoHideRunnable)
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    userSeeking = false
+                    player?.seekTo((sb?.progress ?: 0) * 1000L)
+                    scheduleAutoHide()
+                }
+            })
+        }
+        controlsOverlay.addView(seekBar)
+
+        // Row 3: Back, −10s, Play/Pause, +10s, Quality, Audio, CC, Speed, Full
+        val row3Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row3.addView(pill("← Back") { finish() })
+        row3.addView(pill("−10s") {
+            player?.let { it.seekTo((it.currentPosition - 10_000L).coerceAtLeast(0L)) }
+        })
+        playPauseBtn = pill("❚❚", primary = true) {
+            player?.let {
+                if (it.isPlaying) {
+                    it.pause()
+                    playPauseBtn.text = "▶"
+                    handler.removeCallbacks(autoHideRunnable)
+                } else {
+                    it.play()
+                    playPauseBtn.text = "❚❚"
+                    scheduleAutoHide()
+                }
+            }
+        }
+        row3.addView(playPauseBtn)
+        row3.addView(pill("+10s") {
+            player?.let { it.seekTo(it.currentPosition + 10_000L) }
+        })
+        qualityBtn = pill(if (store.qualityPref == "auto") "Auto ▾" else "${store.qualityPref} ▾") { showQualityDialog() }
+        audioBtn = pill(if (kind == "anime") (if (audioType == "dub") "DUB ▾" else "SUB ▾") else "Audio ▾") { showAudioDialog() }
+        ccBtn = pill(if (store.subsEnabled) "CC:On ▾" else "CC:Off ▾") { showSubtitleDialog() }
+        speedBtn = pill("${store.speedPref}x ▾") { showSpeedDialog() }
+        fullBtn = pill(if (isFullscreen) "Exit Full" else "Full") { toggleFullscreen() }
+        row3.addView(qualityBtn)
+        row3.addView(audioBtn)
+        row3.addView(ccBtn)
+        row3.addView(speedBtn)
+        row3.addView(fullBtn)
+        row3Scroll.addView(row3)
+        controlsOverlay.addView(row3Scroll)
+
+        root.addView(controlsOverlay)
         setContentView(root)
     }
 
@@ -250,8 +366,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun toggleFullscreen() {
         isFullscreen = !isFullscreen
-        requestedOrientation = if (isFullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        applySystemBars(isFullscreen)
+        runCatching {
+            requestedOrientation = if (isFullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            applySystemBars(isFullscreen)
+        }
         fullBtn?.text = if (isFullscreen) "Exit Full" else "Full"
     }
 
@@ -259,10 +377,24 @@ class PlayerActivity : AppCompatActivity() {
         statusText?.visibility = View.VISIBLE
         statusText?.text = "Resolving stream & subtitles..."
         scope.launch {
-            val st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum)
+            var st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum)
             else KomaApi.resolveAnimeStream(epId, audioType)
+
+            // Automatic fallback: if VixSrc returns 404/error (e.g. One Piece / anime on JustWatch), try zanix.tr!
+            if (!st.ok && kind == "jw" && title.isNotBlank()) {
+                statusText?.text = "Trying anime backup server..."
+                val fb = KomaApi.resolveAnimeStreamByTitle(title, epNum, "sub")
+                if (fb.ok) {
+                    st = fb
+                    audioType = "sub"
+                    audioBtn?.text = "SUB ▾"
+                }
+            }
+
             if (!st.ok) {
                 statusText?.text = st.error.ifBlank { "Stream unavailable." }
+                setControlsVisible(true)
+                handler.removeCallbacks(autoHideRunnable)
                 return@launch
             }
             currentStream = st
@@ -278,7 +410,6 @@ class PlayerActivity : AppCompatActivity() {
         didSeekResume = false
         retriedNoSubs = false
 
-        // Pure Media3 DefaultHttpDataSource (avoids OkHttp 4 vs 5 binary mismatch crash!)
         val dsFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
@@ -291,7 +422,6 @@ class PlayerActivity : AppCompatActivity() {
                 }
             )
 
-        // Larger pre-buffer + fast start tuned specifically for VixSrc movie streaming
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(20_000, 90_000, 1_500, 3_000)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -305,10 +435,10 @@ class PlayerActivity : AppCompatActivity() {
         } catch (e: Exception) {
             statusText?.visibility = View.VISIBLE
             statusText?.text = "Player init error: ${e.message}"
+            setControlsVisible(true)
             return
         }
 
-        // Prefer English audio + configured quality ceiling
         val tsp = exo.trackSelectionParameters.buildUpon()
             .setPreferredAudioLanguage("en")
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !store.subsEnabled)
@@ -349,11 +479,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_READY) {
                     statusText?.visibility = View.GONE
+                    // Auto-hide controls smoothly once video starts playing!
+                    scheduleAutoHide()
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Retry once without external subtitles if a subtitle track triggered a parse/HTTP error
                 if (!retriedNoSubs && st.subtitles.isNotEmpty()) {
                     retriedNoSubs = true
                     statusText?.visibility = View.VISIBLE
@@ -365,6 +496,8 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     statusText?.visibility = View.VISIBLE
                     statusText?.text = "Stream error: ${error.localizedMessage ?: error.errorCodeName}"
+                    setControlsVisible(true)
+                    handler.removeCallbacks(autoHideRunnable)
                 }
             }
 
@@ -395,12 +528,14 @@ class PlayerActivity : AppCompatActivity() {
             exo.prepare()
             player = exo
             playerView.player = exo
+            setControlsVisible(false) // Start clean — tap anywhere to show bottom controls!
             handler.removeCallbacks(tickRunnable)
             handler.post(tickRunnable)
         } catch (e: Exception) {
             exo.release()
             statusText?.visibility = View.VISIBLE
             statusText?.text = "Failed to start playback: ${e.message}"
+            setControlsVisible(true)
         }
     }
 
@@ -426,7 +561,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun showAudioDialog() {
-        if (kind == "anime") {
+        if (kind == "anime" || currentStream.referer.contains("novuscloud")) {
             val opts = arrayOf("Japanese (SUB)", "English (DUB)")
             AlertDialog.Builder(this)
                 .setTitle("Audio")
@@ -495,7 +630,6 @@ class PlayerActivity : AppCompatActivity() {
                     else -> {
                         val (lbl, pair) = textTracks[which - 4]
                         store.subsEnabled = true
-                        currentSubLabel = lbl
                         ccBtn?.text = "CC:On ▾"
                         player?.let {
                             it.trackSelectionParameters = it.trackSelectionParameters.buildUpon()
@@ -551,6 +685,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(autoHideRunnable)
         saveCurrentProgress()
         player?.release()
         player = null

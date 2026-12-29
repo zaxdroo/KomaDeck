@@ -1050,16 +1050,42 @@ inline std::vector<EpisodeItem> fetch_anime_episodes(const std::string& slug) {
         return out;
     }
     std::string html = j.at("result").as_str();
-    std::regex ep_re(R"re(<a[^>]+data-id="([^"]+)"[^>]+data-number="([^"]+)"[^>]*title="([^"]*)")re");
+    std::regex ep_re(R"re(<a\b[^>]*class="[^"]*ep-item[^"]*"[^>]*>)re");
+    std::regex id_re(R"re(data-id="([^"]+)")re");
+    std::regex num_re(R"re(data-number="([^"]+)")re");
+    std::regex tit_re(R"re(title="([^"]*)")re");
     auto it = std::sregex_iterator(html.begin(), html.end(), ep_re);
     auto end = std::sregex_iterator();
     for (; it != end; ++it) {
+        std::string tag = (*it)[0].str();
+        std::smatch m_id, m_num, m_tit;
+        if (!std::regex_search(tag, m_id, id_re)) continue;
         EpisodeItem ei;
-        ei.id = (*it)[1].str();
-        ei.number = std::atoi((*it)[2].str().c_str());
-        ei.title = strip_html((*it)[3].str());
+        ei.id = m_id[1].str();
+        ei.number = std::regex_search(tag, m_num, num_re) ? std::atoi(m_num[1].str().c_str()) : static_cast<int>(out.size() + 1);
+        ei.title = std::regex_search(tag, m_tit, tit_re) ? strip_html(m_tit[1].str()) : "";
         if (ei.title.empty()) ei.title = "Episode " + std::to_string(ei.number);
         out.push_back(std::move(ei));
+    }
+    return out;
+}
+
+inline std::string b64_decode(const std::string& in) {
+    static const int T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+    };
+    std::string out; int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (T[c] == -1) { if (c == '=') break; continue; }
+        val = (val << 6) + T[c]; valb += 6;
+        if (valb >= 0) { out.push_back(static_cast<char>((val >> valb) & 0xFF)); valb -= 8; }
     }
     return out;
 }
@@ -1071,28 +1097,18 @@ inline StreamInfo resolve_anime_stream(const std::string& ep_id, const std::stri
     if (body.empty()) { info.error = "Failed to load anime servers."; return info; }
     Json j = Json::parse(body);
 
-    // Find novuscloud.buzz iframe matching requested audio type
-    std::string embed_url;
-    std::string fallback_url;
-    auto check_list = [&](const Json& arr) {
-        for (const auto& s : arr.arr) {
-            std::string url = s.at("iframe").as_str(s.at("link").as_str(s.at("url").as_str()));
-            if (url.find("novuscloud.buzz") != std::string::npos) {
-                std::string st = to_lower(s.at("type").as_str(audio_type));
-                if (st == audio_type && embed_url.empty()) embed_url = url;
-                if (fallback_url.empty()) fallback_url = url;
-            }
+    std::string embed_url, fallback_url;
+    std::string html = j.at("result").as_str();
+    std::regex btn_re(R"re(data-server-type="([^"]+)"[^>]*data-server-name="([^"]+)"[^>]*data-embed="([^"]+)")re");
+    auto bit = std::sregex_iterator(html.begin(), html.end(), btn_re);
+    auto bend = std::sregex_iterator();
+    for (; bit != bend; ++bit) {
+        std::string st = to_lower((*bit)[1].str());
+        std::string dec = b64_decode((*bit)[3].str());
+        if (dec.find("novuscloud.buzz") != std::string::npos) {
+            if (st == audio_type && embed_url.empty()) embed_url = dec;
+            if (fallback_url.empty()) fallback_url = dec;
         }
-    };
-    if (j.at("servers").is_arr()) check_list(j.at("servers"));
-    if (embed_url.empty() && j.at(audio_type).is_arr()) check_list(j.at(audio_type));
-    if (embed_url.empty() && j.at("sub").is_arr()) check_list(j.at("sub"));
-    if (embed_url.empty() && j.at("dub").is_arr()) check_list(j.at("dub"));
-    if (embed_url.empty() && j.at("result").is_str()) {
-        std::string html = j.at("result").as_str();
-        std::regex url_re(R"re(https://novuscloud\.buzz/[^"'\s<>]+)re");
-        std::smatch sm;
-        if (std::regex_search(html, sm, url_re)) fallback_url = sm[0].str();
     }
     if (embed_url.empty()) embed_url = fallback_url;
     if (embed_url.empty()) { info.error = "No direct anime stream available for this episode."; return info; }
@@ -1100,22 +1116,24 @@ inline StreamInfo resolve_anime_stream(const std::string& ep_id, const std::stri
     auto er = http_get(embed_url, "Referer: https://zanix.tr/\r\n");
     if (!er.ok()) { info.error = "Embed HTTP " + std::to_string(er.status); return info; }
     std::smatch m_src;
-    std::regex re_src(R"re(var\s+sourcesUrl\s*=\s*['"]([^'"]+)['"])re");
+    std::regex re_src(R"re(sourcesUrl\s*=\s*['"]([^'"]+)['"])re");
     if (!std::regex_search(er.body, m_src, re_src)) { info.error = "Could not locate sourcesUrl."; return info; }
 
+    std::regex orig_re(R"(^(https?://[^/]+))");
+    std::smatch om;
+    std::string orig = std::regex_search(embed_url, om, orig_re) ? om[1].str() : "https://novuscloud.buzz";
+
     std::string src_url = m_src[1].str();
-    if (src_url.rfind("http", 0) != 0) {
-        std::regex orig_re(R"(^(https?://[^/]+))");
-        std::smatch om;
-        if (std::regex_search(embed_url, om, orig_re)) {
-            src_url = om[1].str() + (src_url[0] == '/' ? "" : "/") + src_url;
-        }
-    }
+    if (src_url.rfind("http", 0) != 0) src_url = orig + (src_url[0] == '/' ? "" : "/") + src_url;
+
     auto sr = http_get(src_url, "Accept: application/json\r\nReferer: " + embed_url + "\r\n");
     if (!sr.ok()) { info.error = "sourcesUrl HTTP " + std::to_string(sr.status); return info; }
     Json sj = Json::parse(sr.body);
     info.hls_url = sj.at("sources").at(0).at("file").as_str(sj.at("link").at("file").as_str());
+    if (!info.hls_url.empty() && info.hls_url.rfind("http", 0) != 0)
+        info.hls_url = orig + (info.hls_url[0] == '/' ? "" : "/") + info.hls_url;
     info.referer = embed_url;
+    info.origin = orig;
     info.intro_start = sj.at("intro").at("start").as_num(0);
     info.intro_end = sj.at("intro").at("end").as_num(0);
     for (const auto& t : sj.at("tracks").arr) {
@@ -1124,6 +1142,7 @@ inline StreamInfo resolve_anime_stream(const std::string& ep_id, const std::stri
             std::string f = t.at("file").as_str();
             std::string lbl = t.at("label").as_str("English");
             if (!f.empty()) {
+                if (f.rfind("http", 0) != 0) f = orig + (f[0] == '/' ? "" : "/") + f;
                 info.subtitles.push_back({ lbl, f });
                 if (t.at("default").as_bool() || info.sub_url.empty()) {
                     info.sub_url = f;

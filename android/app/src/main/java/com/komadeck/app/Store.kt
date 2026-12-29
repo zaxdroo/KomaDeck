@@ -149,7 +149,7 @@ class KomaStore(ctx: Context) {
 }
 
 object ImgLoader {
-    private val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 10L).toInt().coerceIn(4096, 24576)
+    private val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 6L).toInt().coerceIn(16384, 49152)
     private val cache = object : LruCache<String, Bitmap>(cacheSizeKb) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
@@ -169,7 +169,10 @@ object ImgLoader {
                     KomaApi.httpClient.newCall(rb.build()).execute().use { resp ->
                         if (!resp.isSuccessful) return@withContext null
                         val bytes = resp.body?.bytes() ?: return@withContext null
-                        val opts = BitmapFactory.Options().apply { inSampleSize = 1 }
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = 1
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                     }
                 } catch (_: Exception) {

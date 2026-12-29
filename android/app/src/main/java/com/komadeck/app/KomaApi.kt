@@ -71,7 +71,14 @@ data class RichMeta(
     val writers: List<String> = emptyList(),
     val network: String = "",
     val status: String = "",
-    val cast: List<CastMember> = emptyList()
+    val cast: List<CastMember> = emptyList(),
+    val synopsis: String = "",
+    val coverUrl: String = "",
+    val bannerUrl: String = "",
+    val score: Double = 0.0,
+    val year: Int = 0,
+    val genres: List<String> = emptyList(),
+    val episodeCount: Int = 0
 )
 
 data class SubtitleOption(val label: String, val url: String)
@@ -548,20 +555,30 @@ object KomaApi {
         return ""
     }
 
+    private fun upgradeZanixImg(raw: String): String {
+        var img = stripHtml(raw)
+        if (img.startsWith("//")) img = "https:$img"
+        else if (img.startsWith("/")) img = "https://zanix.tr$img"
+        // Replace crushed w=400&rq=q3 thumbnails with crisp high-res posters
+        img = img.replace(Regex("([?&])rq=q\\d+"), "")
+            .replace("w=400", "w=800")
+            .replace("?&", "?")
+            .trimEnd('?', '&')
+        return img
+    }
+
     private fun parseZanixCards(html: String, limit: Int): List<MediaItem> {
         val out = mutableListOf<MediaItem>()
         val seen = mutableSetOf<String>()
         val re = Regex("""<div class="flw-item"[\s\S]*?<img[^>]+data-src="([^"]+)"[\s\S]*?<a[^>]+href="/([^"?#]+)"[^>]*title="([^"]+)"""")
         for (m in re.findAll(html)) {
             if (out.size >= limit) break
-            var img = stripHtml(m.groupValues[1])
+            val img = upgradeZanixImg(m.groupValues[1])
             var href = m.groupValues[2]
             val title = stripHtml(m.groupValues[3])
             if (href.startsWith("watch/")) href = href.substring(6)
             href = href.substringBefore('?')
             if (href.isBlank() || title.isBlank() || !seen.add(href)) continue
-            if (img.startsWith("//")) img = "https:$img"
-            else if (img.startsWith("/")) img = "https://zanix.tr$img"
             out.add(MediaItem(id = href, kind = "anime", type = "TV", title = title, poster = img, genres = listOf("Anime")))
         }
         return out
@@ -578,14 +595,12 @@ object KomaApi {
             val re = Regex("""<li[^>]*>[\s\S]*?<img[^>]+data-src="([^"]+)"[\s\S]*?<a[^>]+href="/([^"?#]+)"[^>]*title="([^"]+)"""")
             for (m in re.findAll(sub)) {
                 if (out.size >= limit) break
-                var img = stripHtml(m.groupValues[1])
+                val img = upgradeZanixImg(m.groupValues[1])
                 var href = m.groupValues[2]
                 val title = stripHtml(m.groupValues[3])
                 if (href.startsWith("watch/")) href = href.substring(6)
                 href = href.substringBefore('?')
                 if (href.isBlank() || !img.contains("poster") || !seen.add(href)) continue
-                if (img.startsWith("//")) img = "https:$img"
-                else if (img.startsWith("/")) img = "https://zanix.tr$img"
                 out.add(MediaItem(id = href, kind = "anime", type = "TV", title = title, poster = img, genres = listOf("Anime")))
             }
         }
@@ -594,6 +609,64 @@ object KomaApi {
             if (seen.add(m.id)) out.add(m)
         }
         out
+    }
+
+    suspend fun fetchAnimeRichMeta(title: String): RichMeta = withContext(Dispatchers.IO) {
+        val q = """query(${"$"}s: String) {
+            Media(search: ${"$"}s, type: ANIME) {
+              title { romaji english }
+              description(asHtml: false)
+              meanScore seasonYear episodes status genres
+              coverImage { extraLarge large }
+              bannerImage
+              studios(isMain: true) { nodes { name } }
+              characters(perPage: 14, sort: [ROLE, FAVOURITES_DESC]) {
+                edges { role node { name { full } image { large medium } } }
+              }
+            }
+        }"""
+        val payload = JSONObject().put("query", q).put("variables", JSONObject().put("s", title))
+        val (code, body) = httpPostJson("https://graphql.anilist.co", payload.toString())
+        if (code !in 200..299 || body.isBlank()) return@withContext RichMeta()
+        return@withContext try {
+            val m = JSONObject(body).optJSONObject("data")?.optJSONObject("Media") ?: return@withContext RichMeta()
+            val desc = stripHtml(m.optString("description", "").replace("<br>", "\n").replace("<br/>", "\n"))
+            val cover = m.optJSONObject("coverImage")?.let { it.optString("extraLarge").ifBlank { it.optString("large") } } ?: ""
+            val banner = m.optString("bannerImage", "")
+            val score = m.optInt("meanScore", 0) / 10.0
+            val year = m.optInt("seasonYear", 0)
+            val eps = m.optInt("episodes", 0)
+            val status = m.optString("status", "").lowercase().replaceFirstChar { it.uppercase() }
+            val studio = m.optJSONObject("studios")?.optJSONArray("nodes")?.optJSONObject(0)?.optString("name", "") ?: ""
+            val genres = mutableListOf<String>()
+            val ga = m.optJSONArray("genres")
+            if (ga != null) for (i in 0 until ga.length()) genres.add(ga.optString(i))
+            val chars = mutableListOf<CastMember>()
+            val ca = m.optJSONObject("characters")?.optJSONArray("edges")
+            if (ca != null) {
+                for (i in 0 until ca.length()) {
+                    val ed = ca.optJSONObject(i) ?: continue
+                    val node = ed.optJSONObject("node") ?: continue
+                    val nm = node.optJSONObject("name")?.optString("full", "") ?: ""
+                    val im = node.optJSONObject("image")?.let { it.optString("large").ifBlank { it.optString("medium") } } ?: ""
+                    if (nm.isNotBlank()) chars.add(CastMember(nm, ed.optString("role", ""), "CHARACTER", im))
+                }
+            }
+            RichMeta(
+                network = studio,
+                status = status,
+                cast = chars,
+                synopsis = desc,
+                coverUrl = cover,
+                bannerUrl = banner,
+                score = score,
+                year = year,
+                genres = genres,
+                episodeCount = eps
+            )
+        } catch (_: Exception) {
+            RichMeta()
+        }
     }
 
     suspend fun fetchAnimeSearch(q: String, limit: Int = 16): List<MediaItem> = withContext(Dispatchers.IO) {
@@ -620,11 +693,17 @@ object KomaApi {
                 return@withContext out
             }
             val html = j.optString("result", "")
-            val re = Regex("""<a[^>]+data-id="([^"]+)"[^>]+data-number="([^"]+)"[^>]*title="([^"]*)"""")
-            for (m in re.findAll(html)) {
-                val n = m.groupValues[2].toIntOrNull() ?: (out.size + 1)
-                val t = stripHtml(m.groupValues[3]).ifBlank { "Episode $n" }
-                out.add(EpisodeItem(m.groupValues[1], 1, n, 24, t))
+            // Match each <a ...> episode element regardless of attribute ordering!
+            val aRe = Regex("""<a\b[^>]*class="[^"]*ep-item[^"]*"[^>]*>""")
+            val idRe = Regex("""data-id="([^"]+)"""")
+            val numRe = Regex("""data-number="([^"]+)"""")
+            val titleRe = Regex("""title="([^"]*)"""")
+            for (am in aRe.findAll(html)) {
+                val tag = am.value
+                val id = idRe.find(tag)?.groupValues?.get(1) ?: continue
+                val n = numRe.find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: (out.size + 1)
+                val t = stripHtml(titleRe.find(tag)?.groupValues?.get(1) ?: "").ifBlank { "Episode $n" }
+                out.add(EpisodeItem(id, 1, n, 24, t))
             }
         } catch (_: Exception) {}
         out
@@ -638,43 +717,41 @@ object KomaApi {
             var fallback = ""
             try {
                 val j = JSONObject(body)
-                fun scan(arr: JSONArray?) {
-                    if (arr == null) return
-                    for (i in 0 until arr.length()) {
-                        val s = arr.optJSONObject(i) ?: continue
-                        val u = s.optString("iframe").ifBlank { s.optString("link").ifBlank { s.optString("url") } }
-                        if (u.contains("novuscloud.buzz")) {
-                            val st = s.optString("type", audioType).lowercase()
-                            if (st == audioType && embedUrl.isBlank()) embedUrl = u
-                            if (fallback.isBlank()) fallback = u
-                        }
+                val html = j.optString("result", "")
+                // Decode base64 data-embed buttons (real zanix.tr format!)
+                val btnRe = Regex("""data-server-type="([^"]+)"[^>]*data-server-name="([^"]+)"[^>]*data-embed="([^"]+)"""")
+                for (bm in btnRe.findAll(html)) {
+                    val st = bm.groupValues[1].lowercase()
+                    val b64 = bm.groupValues[3]
+                    val dec = try {
+                        String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+                    } catch (_: Exception) { "" }
+                    if (dec.contains("novuscloud.buzz")) {
+                        if (st == audioType && embedUrl.isBlank()) embedUrl = dec
+                        if (fallback.isBlank()) fallback = dec
                     }
                 }
-                scan(j.optJSONArray("servers"))
-                if (embedUrl.isBlank()) scan(j.optJSONArray(audioType))
-                if (embedUrl.isBlank()) scan(j.optJSONArray("sub"))
-                if (embedUrl.isBlank()) scan(j.optJSONArray("dub"))
-                if (embedUrl.isBlank() && fallback.isBlank()) {
-                    fallback = Regex("""https://novuscloud\.buzz/[^"'\s<>]+""").find(j.optString("result", ""))?.value ?: ""
-                }
+                if (embedUrl.isBlank()) embedUrl = fallback
             } catch (_: Exception) {}
-            if (embedUrl.isBlank()) embedUrl = fallback
-            if (embedUrl.isBlank()) return@withContext StreamInfo(error = "No direct stream available.")
+            if (embedUrl.isBlank()) return@withContext StreamInfo(error = "No direct anime stream available for this episode.")
 
+            val orig = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.get(1) ?: "https://novuscloud.buzz"
             val (ec, eHtml) = httpGet(embedUrl, mapOf("Referer" to "https://zanix.tr/"))
             if (ec !in 200..299) return@withContext StreamInfo(error = "Embed HTTP $ec")
-            var srcUrl = Regex("""var\s+sourcesUrl\s*=\s*['"]([^'"]+)['"]""").find(eHtml)?.groupValues?.get(1) ?: ""
+            var srcUrl = Regex("""var\s+sourcesUrl\s*=\s*['"]([^'"]+)['"]""").find(eHtml)?.groupValues?.get(1)
+                ?: Regex("""sourcesUrl\s*=\s*['"]([^'"]+)['"]""").find(eHtml)?.groupValues?.get(1) ?: ""
             if (srcUrl.isBlank()) return@withContext StreamInfo(error = "sourcesUrl not found.")
-            if (!srcUrl.startsWith("http")) {
-                val orig = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.get(1) ?: ""
-                srcUrl = orig + (if (srcUrl.startsWith("/")) "" else "/") + srcUrl
-            }
+            if (!srcUrl.startsWith("http")) srcUrl = orig + (if (srcUrl.startsWith("/")) "" else "/") + srcUrl
+
             val (sc, sb) = httpGet(srcUrl, mapOf("Accept" to "application/json", "Referer" to embedUrl))
             if (sc !in 200..299) return@withContext StreamInfo(error = "sourcesUrl HTTP $sc")
             try {
                 val sj = JSONObject(sb)
-                val hls = sj.optJSONArray("sources")?.optJSONObject(0)?.optString("file", "")
+                var hls = sj.optJSONArray("sources")?.optJSONObject(0)?.optString("file", "")
                     ?: sj.optJSONObject("link")?.optString("file", "") ?: ""
+                if (hls.isNotBlank() && !hls.startsWith("http")) {
+                    hls = orig + (if (hls.startsWith("/")) "" else "/") + hls
+                }
                 val intro = sj.optJSONObject("intro")
                 val subs = mutableListOf<SubtitleOption>()
                 val tracks = sj.optJSONArray("tracks")
@@ -682,8 +759,9 @@ object KomaApi {
                     for (i in 0 until tracks.length()) {
                         val t = tracks.optJSONObject(i) ?: continue
                         val k = t.optString("kind", "")
-                        val f = t.optString("file", "")
+                        var f = t.optString("file", "")
                         if ((k == "captions" || k == "subtitles") && f.isNotBlank()) {
+                            if (!f.startsWith("http")) f = orig + (if (f.startsWith("/")) "" else "/") + f
                             subs.add(SubtitleOption(t.optString("label", "English"), f))
                         }
                     }
@@ -692,6 +770,7 @@ object KomaApi {
                 else StreamInfo(
                     hlsUrl = hls,
                     referer = embedUrl,
+                    origin = orig,
                     subtitles = subs,
                     introStart = intro?.optDouble("start", 0.0) ?: 0.0,
                     introEnd = intro?.optDouble("end", 0.0) ?: 0.0
@@ -699,6 +778,17 @@ object KomaApi {
             } catch (_: Exception) {
                 StreamInfo(error = "Invalid stream response.")
             }
+        }
+
+    suspend fun resolveAnimeStreamByTitle(title: String, epNum: Int, audioType: String = "sub"): StreamInfo =
+        withContext(Dispatchers.IO) {
+            val matches = fetchAnimeSearch(title, 6)
+            if (matches.isEmpty()) return@withContext StreamInfo(error = "Not found on VixSrc or Anime servers.")
+            val best = matches.firstOrNull { it.title.equals(title, ignoreCase = true) } ?: matches.first()
+            val eps = fetchAnimeEpisodes(best.id)
+            if (eps.isEmpty()) return@withContext StreamInfo(error = "No episodes found for ${best.title}.")
+            val ep = eps.firstOrNull { it.number == epNum } ?: eps.first()
+            resolveAnimeStream(ep.id, if (audioType == "dub") "dub" else "sub")
         }
 
     fun rankForYou(jwPool: List<MediaItem>, animePool: List<MediaItem>, favIds: Set<String>, progressIds: Set<String>, mode: String): List<MediaItem> {

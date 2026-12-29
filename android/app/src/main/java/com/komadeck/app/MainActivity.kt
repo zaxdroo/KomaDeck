@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var searchResults = listOf<MediaItem>()
     private var searchQuery = ""
     private var lastUpdateInfo = UpdateInfo()
+    private var catalogLoading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,7 +83,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (activeTab == "home" || activeTab == "library") renderTab(activeTab)
+        if (jwPopular.isEmpty() && animeList.isEmpty()) {
+            if (!catalogLoading) loadCatalog()
+        } else if (activeTab == "home" || activeTab == "library") {
+            renderTab(activeTab)
+        }
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -236,13 +241,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadCatalog() {
+        if (catalogLoading) return
+        catalogLoading = true
+        showMessage("Loading Movies, TV & Anime...")
         scope.launch {
             val pop = KomaApi.fetchJwPopular("ALL", 24)
             val mov = KomaApi.fetchJwPopular("MOVIE", 20)
             val shw = KomaApi.fetchJwPopular("SHOW", 20)
             val ani = KomaApi.fetchAnimeTrending(18)
+            catalogLoading = false
             jwPopular = pop; jwMovies = mov; jwShows = shw; animeList = ani
-            renderTab(activeTab)
+            if (pop.isEmpty() && ani.isEmpty()) {
+                contentFrame.removeAllViews()
+                val box = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+                box.addView(txt("Could not reach catalog servers.", 15f, Color.parseColor("#CFCFD9")).apply { setPadding(0, 0, 0, dp(12)) })
+                box.addView(pillBtn("Retry", true) { loadCatalog() })
+                contentFrame.addView(box)
+            } else {
+                renderTab(activeTab)
+            }
         }
     }
 
@@ -547,6 +568,17 @@ class MainActivity : AppCompatActivity() {
                 rich = KomaApi.fetchRichMeta(item)
             } else {
                 animeEps = KomaApi.fetchAnimeEpisodes(initial.id)
+                rich = KomaApi.fetchAnimeRichMeta(initial.title)
+                if (rich.synopsis.isNotBlank() || rich.coverUrl.isNotBlank() || rich.bannerUrl.isNotBlank()) {
+                    item = item.copy(
+                        synopsis = rich.synopsis.ifBlank { item.synopsis },
+                        poster = rich.coverUrl.ifBlank { item.poster },
+                        backdrop = rich.bannerUrl.ifBlank { rich.coverUrl.ifBlank { item.backdrop } },
+                        imdbScore = if (rich.score > 0) rich.score else item.imdbScore,
+                        year = if (rich.year > 0) rich.year else item.year,
+                        genres = if (rich.genres.isNotEmpty()) rich.genres else item.genres
+                    )
+                }
             }
 
             if (autoPlay) {
@@ -675,7 +707,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (rich.cast.isNotEmpty()) {
-                body.addView(txt("Cast & Crew (${rich.cast.size})", 17f, Color.WHITE, true).apply { setPadding(0, dp(14), 0, dp(8)) })
+                val hdrLabel = if (item.kind == "anime") "Characters (${rich.cast.size})" else "Cast & Crew (${rich.cast.size})"
+                body.addView(txt(hdrLabel, 17f, Color.WHITE, true).apply { setPadding(0, dp(14), 0, dp(8)) })
                 for (cm in rich.cast.take(18)) {
                     val cr = LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.HORIZONTAL
