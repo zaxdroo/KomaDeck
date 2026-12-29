@@ -1,0 +1,156 @@
+[
+  {
+    "file": "luffy.jpg",
+    "slug": "luffy",
+    "name": "Monkey D. Luffy",
+    "series": "One Piece",
+    "url": "/assets/avatars/luffy.jpg"
+  },
+  {
+    "file": "zoro.jpg",
+    "slug": "zoro",
+    "name": "Roronoa Zoro",
+    "series": "One Piece",
+    "url": "/assets/avatars/zoro.jpg"
+  },
+  {
+    "file": "robin.jpg",
+    "slug": "robin",
+    "name": "Nico Robin",
+    "series": "One Piece",
+    "url": "/assets/avatars/robin.jpg"
+  },
+  {
+    "file": "naruto.jpg",
+    "slug": "naruto",
+    "name": "Naruto Uzumaki",
+    "series": "Naruto",
+    "url": "/assets/avatars/naruto.jpg"
+  },
+  {
+    "file": "sasuke.jpg",
+    "slug": "sasuke",
+    "name": "Sasuke Uchiha",
+    "series": "Naruto",
+    "url": "/assets/avatars/sasuke.jpg"
+  },
+  {
+    "file": "kakashi.jpg",
+    "slug": "kakashi",
+    "name": "Kakashi Hatake",
+    "series": "Naruto",
+    "url": "/assets/avatars/kakashi.jpg"
+  },
+  {
+    "file": "frieren.jpg",
+    "slug": "frieren",
+    "name": "Frieren",
+    "series": "Frieren",
+    "url": "/assets/avatars/frieren.jpg"
+  },
+  {
+    "file": "fern.jpg",
+    "slug": "fern",
+    "name": "Fern",
+    "series": "Frieren",
+    "url": "/assets/avatars/fern.jpg"
+  },
+  {
+    "file": "yuji.jpg",
+    "slug": "yuji",
+    "name": "Yuji Itadori",
+    "series": "Jujutsu Kaisen",
+    "url": "/assets/avatars/yuji.jpg"
+  },
+  {
+    "file": "megumi.jpg",
+    "slug": "megumi",
+    "name": "Megumi Fushiguro",
+    "series": "Jujutsu Kaisen",
+    "url": "/assets/avatars/megumi.jpg"
+  },
+  {
+    "file": "nobara.jpg",
+    "slug": "nobara",
+    "name": "Nobara Kugisaki",
+    "series": "Jujutsu Kaisen",
+    "url": "/assets/avatars/nobara.jpg"
+  },
+  {
+    "file": "tanjiro.jpg",
+    "slug": "tanjiro",
+    "name": "Tanjiro Kamado",
+    "series": "Demon Slayer",
+    "url": "/assets/avatars/tanjiro.jpg"
+  },
+  {
+    "file": "nezuko.jpg",
+    "slug": "nezuko",
+    "name": "Nezuko Kamado",
+    "series": "Demon Slayer",
+    "url": "/assets/avatars/nezuko.jpg"
+  },
+  {
+    "file": "eren.jpg",
+    "slug": "eren",
+    "name": "Eren Yeager",
+    "series": "Attack on Titan",
+    "url": "/assets/avatars/eren.jpg"
+  },
+  {
+    "file": "mikasa.jpg",
+    "slug": "mikasa",
+    "name": "Mikasa Ackerman",
+    "series": "Attack on Titan",
+    "url": "/assets/avatars/mikasa.jpg"
+  },
+  {
+    "file": "ichigo.jpg",
+    "slug": "ichigo",
+    "name": "Ichigo Kurosaki",
+    "series": "Bleach",
+    "url": "/assets/avatars/ichigo.jpg"
+  },
+  {
+    "file": "denji.jpg",
+    "slug": "denji",
+    "name": "Denji",
+    "series": "Chainsaw Man",
+    "url": "/assets/avatars/denji.jpg"
+  },
+  {
+    "file": "power.jpg",
+    "slug": "power",
+    "name": "Power",
+    "series": "Chainsaw Man",
+    "url": "/assets/avatars/power.jpg"
+  },
+  {
+    "file": "makima.jpg",
+    "slug": "makima",
+    "name": "Makima",
+    "series": "Chainsaw Man",
+    "url": "/assets/avatars/makima.jpg"
+  },
+  {
+    "file": "l-lawliet.jpg",
+    "slug": "l-lawliet",
+    "name": "L Lawliet",
+    "series": "Death Note",
+    "url": "/assets/avatars/l-lawliet.jpg"
+  },
+  {
+    "file": "light.jpg",
+    "slug": "light",
+    "name": "Light Yagami",
+    "series": "Death Note",
+    "url": "/assets/avatars/light.jpg"
+  },
+  {
+    "file": "jinwoo.jpg",
+    "slug": "jinwoo",
+    "name": "Sung Jin-Woo",
+    "series": "Solo Leveling",
+    "url": "/assets/avatars/jinwoo.jpg"
+  }
+]

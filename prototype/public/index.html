@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian" data-poster-mode="color" data-density="comfortable">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#09090a" id="themeColorMeta" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>KomaDeck</title>
+    <link rel="preconnect" href="https://novuscloud.buzz" crossorigin />
+    <link rel="dns-prefetch" href="https://novuscloud.buzz" />
+    <link rel="preconnect" href="https://s4.zanix.tr" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/vendor/hls.min.js" defer></script>
+  </head>
+  <body class="no-trace-dock">
+    <div class="film-grain-overlay" id="filmGrainOverlay" aria-hidden="true" hidden></div>
+
+    <!-- Animated Cinema Sign-In / Profile Select -->
+    <div class="welcome-gate" id="welcomeGate" hidden>
+      <div class="welcome-backdrop" aria-hidden="true">
+        <div class="welcome-marquee-row is-left" id="welcomeMarqueeA"></div>
+        <div class="welcome-marquee-row is-right" id="welcomeMarqueeB"></div>
+        <div class="welcome-vignette"></div>
+      </div>
+
+      <div class="welcome-stage">
+        <div class="welcome-brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">KOMADECK</span>
+        </div>
+
+        <!-- Step 1: Pick Profile / Guest / Add -->
+        <div class="welcome-panel" id="welcomePickerPanel">
+          <h1 class="welcome-title">Who's watching?</h1>
+          <div class="welcome-row" id="welcomeProfilesRow"></div>
+          <button type="button" class="welcome-guest-pill" id="welcomeGuestBtn">Continue as Guest</button>
+        </div>
+
+        <!-- Step 2: Create Profile with Official Character Avatars -->
+        <form class="welcome-creator" id="welcomeCreateForm" hidden>
+          <div class="creator-head">
+            <button type="button" class="btn-outline" id="welcomeBackBtn">← Back</button>
+            <h1 class="creator-title">Create Profile</h1>
+          </div>
+
+          <div class="creator-grid">
+            <div class="creator-preview">
+              <div class="creator-avatar-ring" id="welcomePreviewWrap">
+                <img id="welcomePreviewImg" src="/assets/avatars/luffy.jpg" alt="" />
+              </div>
+              <div class="creator-preview-name" id="welcomePreviewName">New Viewer</div>
+              <div class="creator-preview-char" id="welcomePreviewChar">Monkey D. Luffy</div>
+              <input id="welcomeNameInput" class="text-input" type="text" maxlength="40" placeholder="Display name" required />
+              <input id="welcomeHandleInput" class="text-input" type="text" maxlength="28" placeholder="@handle (optional)" />
+              <button type="submit" class="btn-solid creator-submit">Create &amp; Watch</button>
+            </div>
+
+            <div class="creator-picker-col">
+              <div class="series-filter-bar" id="welcomeSeriesFilter"></div>
+              <div class="avatar-picker-grid" id="welcomeIconPicker"></div>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Left Cinema Navigation Rail (Desktop > 768px) -->
+    <aside class="side-rail" id="sideRail" aria-label="Primary navigation">
+      <button class="rail-brand" id="brandBtn" type="button" aria-label="KomaDeck Home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="rail-label brand-name">KOMADECK</span>
+      </button>
+
+      <nav class="rail-nav" aria-label="Primary">
+        <button class="rail-item" id="railSearchBtn" type="button" aria-label="Search anime" title="Search (/)">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <circle cx="11" cy="11" r="7.2"></circle>
+              <line x1="21" y1="21" x2="16.4" y2="16.4"></line>
+            </svg>
+          </span>
+          <span class="rail-label">Search</span>
+        </button>
+
+        <button class="rail-item is-active" data-nav="discover" id="navDiscover" type="button" aria-label="Home" title="Home">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"></path>
+            </svg>
+          </span>
+          <span class="rail-label">Home</span>
+        </button>
+
+        <button class="rail-item" id="railScheduleBtn" type="button" aria-label="Schedule" title="Weekly Schedule">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <rect x="3" y="4.5" width="18" height="16.5" rx="2"></rect>
+              <line x1="16" y1="2.5" x2="16" y2="6.5"></line>
+              <line x1="8" y1="2.5" x2="8" y2="6.5"></line>
+              <line x1="3" y1="10" x2="21" y2="10"></line>
+            </svg>
+          </span>
+          <span class="rail-label">Schedule</span>
+        </button>
+
+        <button class="rail-item" data-nav="browse" id="navBrowse" type="button" aria-label="Series & Browse" title="Series & Browse">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <rect x="2.5" y="4.5" width="19" height="13" rx="2"></rect>
+              <line x1="8" y1="20.5" x2="16" y2="20.5"></line>
+            </svg>
+          </span>
+          <span class="rail-label">Series &amp; Browse</span>
+        </button>
+
+        <button class="rail-item" data-nav="cinema" id="railMoviesBtn" type="button" aria-label="Movies & TV (JustWatch)" title="Movies & TV">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <rect x="2.5" y="5" width="19" height="15" rx="2"></rect>
+              <line x1="2.5" y1="10" x2="21.5" y2="10"></line>
+              <line x1="7.5" y1="5" x2="10" y2="10"></line>
+              <line x1="14" y1="5" x2="16.5" y2="10"></line>
+            </svg>
+          </span>
+          <span class="rail-label">Movies &amp; TV</span>
+        </button>
+
+        <button class="rail-item" data-nav="library" id="navLibrary" type="button" aria-label="My List" title="My List">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </span>
+          <span class="rail-label">My List</span>
+        </button>
+
+        <button class="rail-item" data-nav="downloads" id="navDownloads" type="button" aria-label="Downloads" title="Downloads">
+          <span class="rail-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span class="rail-count" id="downloadsNavCount" hidden>0</span>
+          </span>
+          <span class="rail-label">Downloads</span>
+        </button>
+      </nav>
+
+      <button class="rail-profile" data-nav="profile" id="navProfile" type="button" aria-label="Profile and settings" title="Profile & Settings">
+        <span class="profile-chip-avatar" id="headerAvatar"></span>
+        <span class="rail-label profile-chip-name" id="headerProfileName">Guest</span>
+      </button>
+    </aside>
+
+    <!-- Compact Mobile Header (shown on <= 768px) -->
+    <header class="mobile-topbar" id="mobileTopbar">
+      <button class="brand" id="mobileBrandBtn" type="button" aria-label="Go home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">KOMADECK</span>
+      </button>
+      <button class="mobile-search-trigger" id="mobileSearchBtn" type="button" aria-label="Search anime">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7.5"></circle>
+          <line x1="21" y1="21" x2="16.5" y2="16.5"></line>
+        </svg>
+        <span>Search</span>
+      </button>
+    </header>
+
+    <!-- Floating Cinema Search Overlay -->
+    <div class="search-overlay" id="searchOverlay" hidden>
+      <div class="search-overlay-card" role="dialog" aria-modal="true" aria-label="Search">
+        <div class="search-mode-bar">
+          <div class="segmented" role="group" aria-label="Search catalog">
+            <button type="button" class="seg-btn is-active" id="searchModeAll">All</button>
+            <button type="button" class="seg-btn" id="searchModeAnime">Anime</button>
+            <button type="button" class="seg-btn" id="searchModeJw">Movies &amp; TV</button>
+          </div>
+          <span class="section-meta" id="searchModeHint">Anime, Movies &amp; TV combined</span>
+        </div>
+        <form class="search-form" id="searchForm" autocomplete="off">
+          <span class="search-lead-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7.5"></circle>
+              <line x1="21" y1="21" x2="16.5" y2="16.5"></line>
+            </svg>
+          </span>
+          <label class="sr-only" for="searchInput">Search</label>
+          <input id="searchInput" type="search" placeholder="Search anime, movies &amp; TV shows..." enterkeyhint="search" />
+          <button type="submit" class="btn-solid search-submit-btn">Search</button>
+          <button type="button" class="btn-outline search-close-btn" id="closeSearchBtn" aria-label="Close search">Esc</button>
+          <div class="suggestions-panel" id="suggestionsPanel" hidden></div>
+        </form>
+        <div class="search-quick-genres" id="searchQuickGenres">
+          <button type="button" class="genre-chip" data-quick-genre="action">Action</button>
+          <button type="button" class="genre-chip" data-quick-genre="adventure">Adventure</button>
+          <button type="button" class="genre-chip" data-quick-genre="fantasy">Fantasy</button>
+          <button type="button" class="genre-chip" data-quick-genre="sci-fi">Sci-Fi</button>
+          <button type="button" class="genre-chip" data-quick-genre="mystery">Mystery</button>
+          <button type="button" class="genre-chip" data-quick-genre="romance">Romance</button>
+          <button type="button" class="genre-chip" data-quick-genre="thriller">Thriller</button>
+        </div>
+      </div>
+    </div>
+
+    <main class="page-shell">
+      <div class="banner-alert" id="globalAlert" hidden></div>
+
+      <!-- HOME / DISCOVER VIEW -->
+      <section id="discoverView" class="view view-discover">
+        <div class="cinema-stage">
+          <div class="hero" id="heroSection">
+            <div class="hero-skeleton">Loading spotlight...</div>
+          </div>
+
+          <section class="cinema-overlap-shelf" id="trendingSection" hidden>
+            <div class="cinema-shelf-head">
+              <h2 class="cinema-shelf-title">Trending Now</h2>
+              <button class="btn-ghost-subtle" id="randomBtn" type="button">Surprise me</button>
+            </div>
+            <div class="scroll-wrap">
+              <button type="button" class="scroll-arrow is-left" data-scroll-target="trendingRow" data-dir="-1" aria-label="Scroll left">‹</button>
+              <div class="cinema-poster-row" id="trendingRow"></div>
+              <button type="button" class="scroll-arrow is-right" data-scroll-target="trendingRow" data-dir="1" aria-label="Scroll right">›</button>
+            </div>
+          </section>
+        </div>
+
+        <div class="discover-body">
+          <section class="content-section" id="searchResultsSection" hidden>
+            <div class="section-head">
+              <h2 class="section-title" id="searchResultsTitle">Search results</h2>
+              <div class="section-right">
+                <span class="section-meta" id="searchResultsMeta"></span>
+                <button class="btn-outline" id="clearSearchBtn" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="poster-grid" id="searchResultsGrid"></div>
+            <div class="pagination" id="searchPagination"></div>
+          </section>
+
+          <section class="content-section" id="continueSection" hidden>
+            <div class="section-head">
+              <h2 class="section-title">Continue Watching</h2>
+              <button class="btn-link" type="button" data-goto-library="continue">See all</button>
+            </div>
+            <div class="continue-row" id="continueRow"></div>
+          </section>
+
+          <section class="content-section" id="favoritesSection" hidden>
+            <div class="section-head">
+              <h2 class="section-title">My Favorites</h2>
+              <button class="btn-link" type="button" data-goto-library="favorites">See all</button>
+            </div>
+            <div class="scroll-wrap">
+              <button type="button" class="scroll-arrow is-left" data-scroll-target="favoritesRow" data-dir="-1" aria-label="Scroll left">‹</button>
+              <div class="cinema-poster-row" id="favoritesRow"></div>
+              <button type="button" class="scroll-arrow is-right" data-scroll-target="favoritesRow" data-dir="1" aria-label="Scroll right">›</button>
+            </div>
+          </section>
+
+          <section class="content-section" id="forYouSection" hidden>
+            <div class="section-head">
+              <div class="foryou-head-left">
+                <h2 class="section-title">Picked For You</h2>
+                <span class="section-meta" id="forYouMeta">Multi-signal ranking</span>
+              </div>
+              <div class="section-right">
+                <button class="btn-outline btn-algo-toggle" id="algoToggleBtn" type="button" aria-expanded="false">Tune Algorithm</button>
+              </div>
+            </div>
+            <div class="algo-panel" id="algoPanel" hidden>
+              <div class="algo-panel-top">
+                <div class="algo-modes" id="algoModes" role="group" aria-label="Recommendation mode">
+                  <button type="button" class="seg-btn is-active" data-algo-mode="balanced">Balanced</button>
+                  <button type="button" class="seg-btn" data-algo-mode="rated">Highest Rated</button>
+                  <button type="button" class="seg-btn" data-algo-mode="discovery">Hidden Gems</button>
+                  <button type="button" class="seg-btn" data-algo-mode="fresh">Fresh Releases</button>
+                </div>
+                <span class="section-meta" id="algoSignalSummary"></span>
+              </div>
+              <div class="algo-genres-bars" id="algoGenresBars"></div>
+            </div>
+            <div class="scroll-wrap">
+              <button type="button" class="scroll-arrow is-left" data-scroll-target="forYouRow" data-dir="-1" aria-label="Scroll left">‹</button>
+              <div class="cinema-poster-row" id="forYouRow"></div>
+              <button type="button" class="scroll-arrow is-right" data-scroll-target="forYouRow" data-dir="1" aria-label="Scroll right">›</button>
+            </div>
+          </section>
+
+          <section class="content-section" id="jwHomeSection" hidden>
+            <div class="section-head">
+              <h2 class="section-title">Popular Movies &amp; TV</h2>
+              <div class="section-right">
+                <span class="section-meta">Stream in KomaDeck</span>
+                <button class="btn-link" type="button" data-nav="cinema">Movies &amp; TV Hub →</button>
+              </div>
+            </div>
+            <div class="scroll-wrap">
+              <button type="button" class="scroll-arrow is-left" data-scroll-target="jwHomeRow" data-dir="-1" aria-label="Scroll left">‹</button>
+              <div class="cinema-poster-row" id="jwHomeRow"></div>
+              <button type="button" class="scroll-arrow is-right" data-scroll-target="jwHomeRow" data-dir="1" aria-label="Scroll right">›</button>
+            </div>
+          </section>
+
+          <section class="content-section" id="airingSection">
+            <div class="section-head">
+              <h2 class="section-title">Top Airing</h2>
+              <button class="btn-outline" id="loadMoreAiringBtn" type="button">Load more</button>
+            </div>
+            <div class="poster-grid" id="airingGrid"></div>
+          </section>
+
+          <section class="content-section" id="updatedSection" hidden>
+            <div class="section-head">
+              <h2 class="section-title">Recently Updated</h2>
+            </div>
+            <div class="scroll-wrap">
+              <button type="button" class="scroll-arrow is-left" data-scroll-target="updatedRow" data-dir="-1" aria-label="Scroll left">‹</button>
+              <div class="cinema-poster-row" id="updatedRow"></div>
+              <button type="button" class="scroll-arrow is-right" data-scroll-target="updatedRow" data-dir="1" aria-label="Scroll right">›</button>
+            </div>
+          </section>
+
+          <section class="content-section" id="popularSection">
+            <div class="section-head">
+              <h2 class="section-title">Most Popular</h2>
+              <button class="btn-outline" id="loadMorePopularBtn" type="button">Load more</button>
+            </div>
+            <div class="poster-grid" id="popularGrid"></div>
+          </section>
+
+          <section class="content-section" id="moviesSection">
+            <div class="section-head">
+              <h2 class="section-title">Movies</h2>
+              <button class="btn-outline" id="loadMoreMoviesBtn" type="button">Load more</button>
+            </div>
+            <div class="poster-grid" id="moviesGrid"></div>
+          </section>
+
+          <section class="content-section" id="scheduleSection">
+            <div class="section-head">
+              <h2 class="section-title">Weekly Schedule</h2>
+            </div>
+            <div class="day-tabs" id="scheduleDayTabs"></div>
+            <div class="schedule-list" id="scheduleList">
+              <div class="empty-state">Loading schedule...</div>
+            </div>
+          </section>
+
+          <section class="content-section" id="newsSection">
+            <div class="section-head">
+              <h2 class="section-title">News</h2>
+              <div class="section-right">
+                <button class="btn-outline" id="newsPrevBtn" type="button" disabled>Prev</button>
+                <span class="section-meta" id="newsPageLabel">Page 1</span>
+                <button class="btn-outline" id="newsNextBtn" type="button">Next</button>
+              </div>
+            </div>
+            <div class="news-grid" id="newsGrid">
+              <div class="empty-state">Loading news...</div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- MOVIES & TV HUB (Powered by JustWatch) -->
+      <section id="cinemaView" class="view view-cinema" hidden>
+        <div class="hero jw-hero" id="jwHeroSection">
+          <div class="hero-skeleton">Loading Movies &amp; TV...</div>
+        </div>
+
+        <div class="discover-body jw-body">
+          <div class="jw-controls-bar">
+            <form class="jw-search-form" id="jwSearchForm" autocomplete="off">
+              <input id="jwSearchInput" class="text-input" type="search" placeholder="Search movies &amp; TV shows (JustWatch)..." enterkeyhint="search" />
+              <button type="submit" class="btn-solid">Search</button>
+              <button type="button" class="btn-outline" id="jwClearSearchBtn" hidden>Clear</button>
+            </form>
+
+            <div class="bar-group">
+              <div class="segmented" role="group" aria-label="Media type" id="jwTypeToggle">
+                <button type="button" class="seg-btn is-active" data-jw-type="ALL">All</button>
+                <button type="button" class="seg-btn" data-jw-type="MOVIE">Movies</button>
+                <button type="button" class="seg-btn" data-jw-type="SHOW">TV Shows</button>
+              </div>
+
+              <select id="jwCountrySelect" class="select-input select-compact" aria-label="Region">
+                <option value="US">US</option>
+                <option value="GB">UK</option>
+                <option value="CA">Canada</option>
+                <option value="AU">Australia</option>
+                <option value="DE">Germany</option>
+                <option value="FR">France</option>
+                <option value="JP">Japan</option>
+                <option value="IN">India</option>
+                <option value="BR">Brazil</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="jw-provider-bar" id="jwProviderBar" aria-label="Filter by streaming service"></div>
+
+          <section class="content-section">
+            <div class="section-head">
+              <h2 class="section-title" id="jwGridTitle">Popular Movies &amp; TV</h2>
+              <span class="section-meta" id="jwGridMeta">JustWatch · US</span>
+            </div>
+            <div class="poster-grid" id="jwGrid"></div>
+            <div class="pagination">
+              <button type="button" class="btn-outline" id="jwLoadMoreBtn" hidden>Load more</button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- BROWSE VIEW -->
+      <section id="browseView" class="view" hidden>
+        <div class="view-header">
+          <h1 class="view-title">Browse Anime</h1>
+          <div class="section-right">
+            <span class="section-meta" id="browseMeta"></span>
+            <button type="button" class="btn-outline" data-nav="cinema">Movies &amp; TV (JustWatch) →</button>
+          </div>
+        </div>
+
+        <form class="filter-panel" id="filterForm">
+          <div class="filter-grid">
+            <label class="field-label">
+              <span>Type</span>
+              <select id="filterType" class="select-input">
+                <option value="all">All</option>
+                <option value="tv">TV</option>
+                <option value="movie">Movie</option>
+                <option value="ova">OVA</option>
+                <option value="ona">ONA</option>
+                <option value="special">Special</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Status</span>
+              <select id="filterStatus" class="select-input">
+                <option value="all">All</option>
+                <option value="currently_airing">Airing</option>
+                <option value="finished_airing">Completed</option>
+                <option value="not_yet_aired">Upcoming</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Audio</span>
+              <select id="filterLanguage" class="select-input">
+                <option value="all">All</option>
+                <option value="sub">Sub</option>
+                <option value="dub">Dub</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Sort</span>
+              <select id="filterSort" class="select-input">
+                <option value="most-watched">Most Popular</option>
+                <option value="score">Highest Rated</option>
+                <option value="recently-updated">Recently Updated</option>
+                <option value="released-date">Newest</option>
+                <option value="name-az">A–Z</option>
+              </select>
+            </label>
+          </div>
+          <div class="genre-selector" id="filterGenres"></div>
+          <div class="filter-actions">
+            <button type="submit" class="btn-solid">Search</button>
+            <button type="button" class="btn-outline" id="resetFiltersBtn">Reset</button>
+          </div>
+        </form>
+
+        <div class="poster-grid" id="browseGrid"></div>
+        <div class="pagination" id="browsePagination"></div>
+      </section>
+
+      <!-- WATCH VIEW -->
+      <section id="watchView" class="view" hidden>
+        <div class="watch-topbar">
+          <button type="button" class="btn-outline" id="backHomeBtn">← Back</button>
+          <div class="watch-now-title">
+            <div class="watch-title-row">
+              <strong id="watchHeaderTitle">Loading...</strong>
+              <span class="watch-season-pill" id="watchSeasonPill" hidden></span>
+            </div>
+            <div class="watch-sub-row">
+              <span id="watchHeaderAlt" class="watch-header-alt" hidden></span>
+              <span id="watchHeaderEp"></span>
+            </div>
+          </div>
+          <label class="watch-season-select-wrap" id="watchSeasonSelectWrap" hidden>
+            <span class="sr-only">Switch season</span>
+            <select id="watchSeasonSelect" class="select-input select-compact" aria-label="Switch season"></select>
+          </label>
+        </div>
+
+        <div class="watch-layout">
+          <div class="stage-col">
+            <div class="player-frame-wrap" id="playerFrameWrap">
+              <div class="player-placeholder">Select an episode to play.</div>
+            </div>
+
+            <div class="simple-bar">
+              <div class="bar-group">
+                <button type="button" class="btn-outline" id="prevEpBtn">← Prev</button>
+                <button type="button" class="btn-solid" id="nextEpBtn">Next →</button>
+              </div>
+
+              <div class="bar-group">
+                <div class="segmented" role="group" aria-label="Audio">
+                  <button type="button" class="seg-btn is-active" id="audioSubBtn" data-type="sub">SUB</button>
+                  <button type="button" class="seg-btn" id="audioDubBtn" data-type="dub">DUB</button>
+                </div>
+
+                <select id="qualitySelect" class="select-input select-compact" aria-label="Quality" title="Quality">
+                  <option value="-1">Auto</option>
+                </select>
+
+                <select id="captionSelect" class="select-input select-compact" aria-label="Subtitles" title="Subtitles" hidden>
+                  <option value="-1">Subs Off</option>
+                </select>
+
+                <select id="serverSelect" class="select-input select-compact" aria-label="Server" title="Server"></select>
+              </div>
+
+              <div class="bar-group">
+                <button type="button" class="btn-outline" id="watchFavBtn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
+                  </svg>
+                  <span id="watchFavLabel">Favorite</span>
+                </button>
+                <button type="button" class="btn-outline" id="downloadEpBtn" disabled>Download</button>
+              </div>
+            </div>
+
+            <div class="watch-seasons-bar" id="watchSeasonsBar" hidden>
+              <div class="watch-seasons-head">
+                <span class="eyebrow" id="watchSeasonsLabel">Seasons</span>
+                <span class="section-meta" id="watchSeasonsCurrent"></span>
+              </div>
+              <div class="watch-seasons-strip" id="watchSeasonsStrip"></div>
+            </div>
+          </div>
+
+          <aside class="episode-col" aria-label="Episodes">
+            <div class="episode-header">
+              <div class="episode-header-top">
+                <h2 class="episode-heading" id="episodeHeading">Episodes</h2>
+                <div class="segmented" role="group" aria-label="Episode layout">
+                  <button type="button" class="seg-btn is-active" id="epViewGridBtn">Grid</button>
+                  <button type="button" class="seg-btn" id="epViewListBtn">List</button>
+                </div>
+              </div>
+              <form id="epJumpForm" class="ep-jump-row" autocomplete="off">
+                <input id="epJumpInput" class="episode-filter" type="text" placeholder="Go to ep # or title..." aria-label="Go to episode" />
+              </form>
+              <div class="ep-range-bar" id="epRangeBar" hidden></div>
+            </div>
+            <div class="episode-list is-grid" id="episodeList">
+              <div class="empty-state">Loading episodes...</div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- Scroll-down Show Details -->
+        <div class="detail-sheet" id="detailSheet" hidden>
+          <section class="detail-hero-grid" id="animeDetailCard"></section>
+
+          <section class="detail-block" id="nextAirBlock" hidden>
+            <div class="next-air-bar">
+              <strong id="nextAirText"></strong>
+              <span class="section-meta" id="nextAirCountdown"></span>
+            </div>
+          </section>
+
+          <section class="detail-block" id="seasonsBlock" hidden>
+            <div class="section-head"><h2 class="section-title">More Seasons</h2></div>
+            <div class="seasons-grid" id="seasonsGrid"></div>
+          </section>
+
+          <section class="detail-block" id="charactersBlock" hidden>
+            <div class="section-head">
+              <h2 class="section-title" id="charactersHeading">Characters &amp; Cast</h2>
+              <div class="section-right">
+                <div class="segmented" id="castFilterTabs" hidden>
+                  <button class="seg-btn is-active" type="button" data-cast-filter="all">All</button>
+                  <button class="seg-btn" type="button" data-cast-filter="cast">Cast</button>
+                  <button class="seg-btn" type="button" data-cast-filter="crew">Crew</button>
+                </div>
+                <button class="btn-outline" id="charsPrevBtn" type="button" disabled>Prev</button>
+                <span class="section-meta" id="charsPageLabel">1 / 1</span>
+                <button class="btn-outline" id="charsNextBtn" type="button">Next</button>
+              </div>
+            </div>
+            <div class="characters-grid" id="charactersGrid"></div>
+            <div class="cast-more-wrap" id="castMoreWrap" hidden>
+              <button class="btn-outline" id="castExpandBtn" type="button">Show full cast</button>
+            </div>
+          </section>
+
+          <section class="detail-block" id="trailersBlock" hidden>
+            <div class="section-head"><h2 class="section-title">Trailers &amp; Clips</h2></div>
+            <div class="trailers-grid" id="trailersGrid"></div>
+          </section>
+
+          <section class="detail-block" id="relatedBlock" hidden>
+            <div class="section-head"><h2 class="section-title">Related</h2></div>
+            <div class="poster-grid" id="relatedGrid"></div>
+          </section>
+
+          <section class="detail-block" id="recommendedBlock" hidden>
+            <div class="section-head"><h2 class="section-title">You Might Like</h2></div>
+            <div class="poster-grid" id="recommendedGrid"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- MY LIST / LIBRARY VIEW -->
+      <section id="libraryView" class="view" hidden>
+        <div class="view-header">
+          <h1 class="view-title">My List</h1>
+          <button class="btn-outline" id="clearHistoryBtn" type="button" hidden>Clear history</button>
+        </div>
+        <div class="underline-tabs" id="libraryTabs" role="tablist">
+          <button class="u-tab is-active" type="button" data-lib="continue">Continue Watching</button>
+          <button class="u-tab" type="button" data-lib="favorites">Favorites</button>
+          <button class="u-tab" type="button" data-lib="watching">Watching</button>
+          <button class="u-tab" type="button" data-lib="plan">Plan to Watch</button>
+          <button class="u-tab" type="button" data-lib="completed">Completed</button>
+          <button class="u-tab" type="button" data-lib="following">Following</button>
+          <button class="u-tab" type="button" data-lib="history">History</button>
+        </div>
+        <div id="libraryContent" class="library-content"></div>
+      </section>
+
+      <!-- DOWNLOADS VIEW -->
+      <section id="downloadsView" class="view" hidden>
+        <div class="view-header">
+          <h1 class="view-title">Downloads</h1>
+          <span class="section-meta">Saved locally as MP4</span>
+        </div>
+        <div id="downloadsList" class="downloads-list">
+          <div class="empty-state">No downloads yet. Press Download on any episode.</div>
+        </div>
+      </section>
+
+      <!-- PROFILE & SETTINGS VIEW -->
+      <section id="profileView" class="view" hidden>
+        <div class="view-header">
+          <h1 class="view-title">Profile</h1>
+          <div class="section-right">
+            <button class="btn-outline" id="signOutBtn" type="button">Switch / Sign out</button>
+          </div>
+        </div>
+
+        <!-- Rich Banner Showcase Card -->
+        <div class="profile-banner-card" id="activeProfileCard"></div>
+
+        <div class="profile-layout">
+          <aside class="profile-sidebar">
+            <div class="panel-box">
+              <div class="panel-box-head">
+                <span class="eyebrow">Profiles</span>
+                <button class="btn-mini" id="newProfileBtn" type="button">+ New</button>
+              </div>
+              <div class="profile-switcher-list" id="profileSwitcherList"></div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-box-head">
+                <span class="eyebrow">Following</span>
+                <button class="btn-link" type="button" data-goto-library="following">View all</button>
+              </div>
+              <div class="following-mini-list" id="profileFollowingList"></div>
+            </div>
+          </aside>
+
+          <div class="profile-main">
+            <section class="panel-box">
+              <div class="panel-box-head">
+                <h2 class="panel-title">Edit Profile</h2>
+                <button class="btn-outline" id="deleteProfileBtn" type="button">Delete</button>
+              </div>
+              <form id="profileEditForm" class="profile-form">
+                <div class="form-row-2">
+                  <label class="field-label">
+                    <span>Name</span>
+                    <input id="profNameInput" class="text-input" type="text" maxlength="40" required />
+                  </label>
+                  <label class="field-label">
+                    <span>Handle</span>
+                    <input id="profHandleInput" class="text-input" type="text" maxlength="28" />
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field-label">
+                    <span>Title tag</span>
+                    <input id="profTitleTagInput" class="text-input" type="text" maxlength="32" placeholder="e.g. Night Owl, Shonen Fan" />
+                  </label>
+                  <label class="field-label">
+                    <span>Favorite genre</span>
+                    <select id="profGenreInput" class="select-input">
+                      <option value="">None</option>
+                      <option value="Action">Action</option>
+                      <option value="Adventure">Adventure</option>
+                      <option value="Comedy">Comedy</option>
+                      <option value="Drama">Drama</option>
+                      <option value="Fantasy">Fantasy</option>
+                      <option value="Horror">Horror</option>
+                      <option value="Mystery">Mystery</option>
+                      <option value="Psychological">Psychological</option>
+                      <option value="Romance">Romance</option>
+                      <option value="Sci-Fi">Sci-Fi</option>
+                      <option value="Slice of Life">Slice of Life</option>
+                      <option value="Sports">Sports</option>
+                      <option value="Thriller">Thriller</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field-label">
+                    <span>Location (optional)</span>
+                    <input id="profLocationInput" class="text-input" type="text" maxlength="48" placeholder="e.g. Tokyo, CST" />
+                  </label>
+                  <label class="field-label">
+                    <span>Avatar frame</span>
+                    <select id="profAccentInput" class="select-input">
+                      <option value="solid">Solid border</option>
+                      <option value="outline">Subtle outline</option>
+                      <option value="double">Double frame</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field-label">
+                  <span>Bio</span>
+                  <textarea id="profBioInput" class="textarea-input" maxlength="180" placeholder="Tell people what you watch..."></textarea>
+                </label>
+                <label class="field-label">
+                  <span>Favorite quote (optional)</span>
+                  <input id="profQuoteInput" class="text-input" type="text" maxlength="140" placeholder="A memorable line..." />
+                </label>
+
+                <div class="field-label">
+                  <span>Profile banner</span>
+                  <div class="banner-picker-grid" id="bannerPickerGrid"></div>
+                </div>
+
+                <div class="field-label">
+                  <span>Character avatar</span>
+                  <div class="series-filter-bar" id="profileSeriesFilter"></div>
+                  <div class="avatar-picker-grid is-compact" id="avatarStampPicker"></div>
+                </div>
+
+                <div class="field-label">
+                  <span>Profile badges (pick up to 6)</span>
+                  <div class="badge-picker-grid" id="profileStampsPicker"></div>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn-solid">Save profile</button>
+                  <span class="save-confirm" id="profileSaveNote" hidden>Saved</span>
+                </div>
+              </form>
+            </section>
+
+            <section class="panel-box">
+              <div class="panel-box-head">
+                <h2 class="panel-title">Settings</h2>
+                <button class="btn-outline" id="resetSettingsBtn" type="button">Reset</button>
+              </div>
+              <div class="settings-grid">
+                <div class="setting-row">
+                  <div><strong>Theme</strong><p>Keep the interface dark or light black &amp; white.</p></div>
+                  <select id="setTheme" class="select-input">
+                    <option value="obsidian">Dark B&amp;W</option>
+                    <option value="paper">Light B&amp;W</option>
+                    <option value="graphite">Graphite</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <div><strong>Posters</strong><p>Show posters in color (recommended) or black &amp; white.</p></div>
+                  <select id="setPosterMode" class="select-input">
+                    <option value="color">Full color</option>
+                    <option value="hover-color">B&amp;W until hover</option>
+                    <option value="mono">All B&amp;W</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <div><strong>Default audio</strong><p>Start episodes in Sub or Dub.</p></div>
+                  <select id="setDefaultAudio" class="select-input">
+                    <option value="sub">SUB</option>
+                    <option value="dub">DUB</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <div><strong>Default quality</strong><p>720p starts fastest.</p></div>
+                  <select id="setDefaultQuality" class="select-input">
+                    <option value="720">720p</option>
+                    <option value="1080">1080p</option>
+                    <option value="2160">2160p</option>
+                    <option value="auto">Auto</option>
+                  </select>
+                </div>
+                <label class="setting-row setting-toggle">
+                  <div><strong>Auto-play next episode</strong><p>Play the next episode when one ends.</p></div>
+                  <input type="checkbox" id="setAutoPlayNext" />
+                </label>
+                <label class="setting-row setting-toggle">
+                  <div><strong>Auto-skip intro</strong><p>Jump straight past opening themes.</p></div>
+                  <input type="checkbox" id="setAutoSkipIntro" />
+                </label>
+              </div>
+
+              <details class="more-settings">
+                <summary>More settings</summary>
+                <div class="settings-grid">
+                  <div class="setting-row">
+                    <div><strong>Grid size</strong></div>
+                    <select id="setDensity" class="select-input">
+                      <option value="comfortable">Normal</option>
+                      <option value="compact">Compact</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div><strong>Subtitle size</strong></div>
+                    <select id="setSubtitleSize" class="select-input">
+                      <option value="sm">Small</option>
+                      <option value="md">Medium</option>
+                      <option value="lg">Large</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div><strong>Playback speed</strong></div>
+                    <select id="setDefaultSpeed" class="select-input">
+                      <option value="0.75">0.75x</option>
+                      <option value="1">1x</option>
+                      <option value="1.25">1.25x</option>
+                      <option value="1.5">1.5x</option>
+                      <option value="2">2x</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div><strong>Subtitle backing</strong></div>
+                    <select id="setSubtitleBg" class="select-input">
+                      <option value="subtle">Subtle</option>
+                      <option value="solid">Solid</option>
+                      <option value="none">None</option>
+                    </select>
+                  </div>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Subtitles on by default</strong></div>
+                    <input type="checkbox" id="setSubtitlesOn" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Auto-skip outro</strong></div>
+                    <input type="checkbox" id="setAutoSkipOutro" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Subtle film grain</strong></div>
+                    <input type="checkbox" id="setFilmGrain" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Block iframe popups</strong></div>
+                    <input type="checkbox" id="setSandboxIframe" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Show Schedule on Home</strong></div>
+                    <input type="checkbox" id="setShowSchedule" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Show News on Home</strong></div>
+                    <input type="checkbox" id="setShowNews" />
+                  </label>
+                  <label class="setting-row setting-toggle">
+                    <div><strong>Show API debug bar</strong></div>
+                    <input type="checkbox" id="setShowTraceDock" />
+                  </label>
+                  <div class="setting-row">
+                    <div><strong>Backup</strong><p>Export or restore your profile data.</p></div>
+                    <div class="bar-group">
+                      <button class="btn-outline" id="exportProfileBtn" type="button">Export</button>
+                      <label class="btn-outline" style="cursor:pointer;">
+                        <span>Import</span>
+                        <input id="importProfileInput" type="file" accept="application/json" hidden />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Modals -->
+    <div class="modal-backdrop" id="modalBackdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+        <div class="modal-head">
+          <h2 class="modal-title" id="modalTitle">Details</h2>
+          <button type="button" class="btn-outline" id="modalCloseBtn">Close</button>
+        </div>
+        <div class="modal-body" id="modalBody"></div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <!-- Mobile Bottom Navigation (shown on <= 768px) -->
+    <nav class="mobile-nav" id="mobileNav" aria-label="Mobile navigation">
+      <button type="button" class="mobile-nav-item is-active" data-nav="discover" aria-label="Home">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+          <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"></path>
+        </svg>
+        <span>Home</span>
+      </button>
+      <button type="button" class="mobile-nav-item" data-nav="browse" aria-label="Browse">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.2"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.2"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.2"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.2"></rect>
+        </svg>
+        <span>Browse</span>
+      </button>
+      <button type="button" class="mobile-nav-item" data-nav="library" aria-label="My List">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span>My List</span>
+      </button>
+      <button type="button" class="mobile-nav-item" data-nav="downloads" aria-label="Downloads">
+        <span class="mobile-nav-icon-wrap">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span class="mobile-nav-badge" id="mobileDownloadsCount" hidden>0</span>
+        </span>
+        <span>Downloads</span>
+      </button>
+      <button type="button" class="mobile-nav-item" data-nav="profile" aria-label="Profile">
+        <span class="mobile-nav-avatar" id="mobileNavAvatar"></span>
+        <span>Profile</span>
+      </button>
+    </nav>
+
+    <!-- Optional Debug Dock (OFF by default) -->
+    <section class="trace-dock" id="traceDock" hidden aria-label="API Inspector">
+      <button type="button" class="trace-toggle" id="traceToggle" aria-expanded="false">
+        <span class="trace-toggle-left">
+          <span class="trace-badge">API</span>
+          <span class="trace-latest" id="traceLatest">Ready</span>
+        </span>
+        <span class="trace-toggle-right">
+          <span class="trace-count" id="traceCount">0</span>
+          <span class="trace-chevron" aria-hidden="true">▲</span>
+        </span>
+      </button>
+      <div class="trace-body" id="traceBody" hidden>
+        <div class="trace-list" id="traceList"></div>
+        <div class="trace-detail">
+          <div class="trace-detail-head">
+            <code id="traceDetailTitle">Select a request</code>
+            <button type="button" class="btn-mini" id="copyTraceJsonBtn" disabled>Copy</button>
+          </div>
+          <pre class="trace-json" id="traceJson">{}</pre>
+        </div>
+      </div>
+    </section>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

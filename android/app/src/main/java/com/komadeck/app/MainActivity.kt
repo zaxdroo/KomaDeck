@@ -1,0 +1,789 @@
+package com.komadeck.app
+
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var store: KomaStore
+    private lateinit var contentFrame: FrameLayout
+    private lateinit var navBar: LinearLayout
+    private lateinit var updateLabel: TextView
+    private lateinit var updateBtn: TextView
+
+    private var activeTab = "home"
+    private var algoMode = "balanced"
+    private var jwFilter = "ALL"
+
+    private var jwPopular = listOf<MediaItem>()
+    private var jwMovies = listOf<MediaItem>()
+    private var jwShows = listOf<MediaItem>()
+    private var animeList = listOf<MediaItem>()
+    private var searchResults = listOf<MediaItem>()
+    private var searchQuery = ""
+    private var lastUpdateInfo = UpdateInfo()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = KomaStore(this)
+        buildRootUi()
+        loadCatalog()
+        checkUpdatesQuietly()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (activeTab == "home" || activeTab == "library") renderTab(activeTab)
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    private fun roundedBg(fill: Int, stroke: Int? = null, radiusDp: Int = 8): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun txt(s: String, sizeSp: Float = 14f, color: Int = Color.WHITE, bold: Boolean = false): TextView {
+        return TextView(this).apply {
+            text = s
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+    }
+
+    private fun pillBtn(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(if (primary) Color.parseColor("#050506") else Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = roundedBg(
+                if (primary) Color.WHITE else Color.parseColor("#181820"),
+                if (primary) null else Color.parseColor("#353542"),
+                7
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun buildRootUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#060608"))
+        }
+
+        contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        root.addView(contentFrame)
+
+        // Detailed bottom Update Bar anchored above navigation tabs
+        val updStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0D0D13"))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#24242E"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        }
+        root.addView(divider)
+
+        updateLabel = txt("KomaDeck v${BuildConfig.VERSION_NAME} · ${BuildConfig.GH_REPO}", 11f, Color.parseColor("#A4A4B2")).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+        }
+        updateBtn = pillBtn("Check Updates", false) { openUpdateDialog(true) }.apply {
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        updStrip.addView(updateLabel)
+        updStrip.addView(updateBtn)
+        root.addView(updStrip)
+
+        // Bottom Navigation Bar
+        navBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0A0A0E"))
+            setPadding(dp(4), dp(6), dp(4), dp(8))
+        }
+        val tabs = listOf(
+            "home" to "Home",
+            "search" to "Search",
+            "movies" to "Movies",
+            "anime" to "Anime",
+            "library" to "List"
+        )
+        for ((id, lbl) in tabs) {
+            val tv = TextView(this).apply {
+                tag = id
+                text = lbl
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { renderTab(id) }
+            }
+            navBar.addView(tv)
+        }
+        root.addView(navBar)
+        setContentView(root)
+        highlightNav()
+        showMessage("Loading Movies, TV & Anime...")
+    }
+
+    private fun highlightNav() {
+        for (i in 0 until navBar.childCount) {
+            val v = navBar.getChildAt(i) as? TextView ?: continue
+            val act = (v.tag == activeTab)
+            v.setTextColor(if (act) Color.WHITE else Color.parseColor("#888894"))
+            v.background = if (act) roundedBg(Color.parseColor("#20FFFFFF"), null, 8) else null
+        }
+    }
+
+    private fun showMessage(msg: String) {
+        contentFrame.removeAllViews()
+        contentFrame.addView(txt(msg, 15f, Color.parseColor("#A8A8B6")).apply {
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        })
+    }
+
+    private fun loadCatalog() {
+        scope.launch {
+            val pop = KomaApi.fetchJwPopular("ALL", 24)
+            val mov = KomaApi.fetchJwPopular("MOVIE", 20)
+            val shw = KomaApi.fetchJwPopular("SHOW", 20)
+            val ani = KomaApi.fetchAnimeTrending(18)
+            jwPopular = pop; jwMovies = mov; jwShows = shw; animeList = ani
+            renderTab(activeTab)
+        }
+    }
+
+    private fun renderTab(tab: String) {
+        activeTab = tab
+        highlightNav()
+        contentFrame.removeAllViews()
+        val sv = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#060608")) }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sv.addView(col)
+        contentFrame.addView(sv)
+
+        when (tab) {
+            "home" -> renderHome(col)
+            "search" -> renderSearch(col)
+            "movies" -> renderMovies(col)
+            "anime" -> renderGridSection(col, "Top 10 & Trending Anime", animeList)
+            "library" -> renderGridSection(col, "My Favorites", store.getFavorites())
+        }
+    }
+
+    private fun posterCard(m: MediaItem, widthDp: Int, showMatch: Boolean = false): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(widthDp), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(10); bottomMargin = dp(14)
+            }
+            val frame = FrameLayout(this@MainActivity).apply {
+                background = roundedBg(Color.parseColor("#121218"), Color.parseColor("#282832"), 8)
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp((widthDp * 1.48).toInt()))
+            }
+            val iv = ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            ImgLoader.load(scope, iv, m.poster)
+            frame.addView(iv)
+
+            if (m.imdbScore > 0) {
+                frame.addView(txt("★ ${"%.1f".format(m.imdbScore)}", 10.5f, Color.parseColor("#F5C542"), true).apply {
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = roundedBg(Color.parseColor("#CC070709"), null, 4)
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                        leftMargin = dp(6); topMargin = dp(6)
+                    }
+                })
+            } else if (m.kind == "anime") {
+                frame.addView(txt("ANIME", 10f, Color.WHITE, true).apply {
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = roundedBg(Color.parseColor("#CC070709"), null, 4)
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                        leftMargin = dp(6); topMargin = dp(6)
+                    }
+                })
+            }
+            if (showMatch && m.matchPct > 0) {
+                frame.addView(txt("${m.matchPct}%", 10f, Color.BLACK, true).apply {
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = roundedBg(Color.WHITE, null, 4)
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                        rightMargin = dp(6); topMargin = dp(6)
+                    }
+                })
+            }
+            addView(frame)
+            addView(txt(m.title, 12.5f, Color.WHITE, true).apply {
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(2), dp(5), dp(2), 0)
+            })
+            val sub = if (showMatch && m.reason.isNotBlank()) m.reason else if (m.kind == "anime") "Anime" else "${if (m.type == "SHOW") "TV" else "Film"} ${if (m.year > 0) "· ${m.year}" else ""}"
+            addView(txt(sub, 10.5f, Color.parseColor("#9C9CA8")).apply {
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(2), dp(1), dp(2), 0)
+            })
+            setOnClickListener { openDetail(m) }
+        }
+    }
+
+    private fun renderHome(col: LinearLayout) {
+        val hero = jwPopular.firstOrNull { it.backdrop.isNotBlank() } ?: jwPopular.firstOrNull()
+        if (hero != null) {
+            val hf = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(290))
+            }
+            val bg = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            ImgLoader.load(scope, bg, hero.backdrop.ifBlank { hero.poster })
+            hf.addView(bg)
+            hf.addView(View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.parseColor("#44060608"), Color.parseColor("#33060608"), Color.parseColor("#FF060608"))
+                )
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            })
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, dp(16), dp(16))
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            }
+            info.addView(txt(if (hero.type == "SHOW") "FEATURED SERIES" else "FEATURED FILM", 10.5f, Color.parseColor("#D8D8E4"), true))
+            info.addView(txt(hero.title, 28f, Color.WHITE, true))
+            val meta = buildString {
+                if (hero.imdbScore > 0) append("IMDb ★ ${"%.1f".format(hero.imdbScore)}  ·  ")
+                if (hero.tomatometer > 0) append("RT ${hero.tomatometer}%  ·  ")
+                if (hero.year > 0) append("${hero.year}")
+            }
+            if (meta.isNotBlank()) info.addView(txt(meta, 11.5f, Color.parseColor("#DCDCE6")).apply { setPadding(0, dp(2), 0, dp(10)) })
+            val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            btns.addView(pillBtn("▶ Play", true) { openDetail(hero, autoPlay = true) }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) }
+            })
+            btns.addView(pillBtn("Details & Cast", false) { openDetail(hero) }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) }
+            })
+            btns.addView(pillBtn(if (store.isFavorite(hero)) "✓" else "+", false) {
+                store.toggleFavorite(hero); renderTab("home")
+            })
+            info.addView(btns)
+            hf.addView(info)
+            col.addView(hf)
+        }
+
+        // Continue Watching
+        val prog = store.getProgress()
+        if (prog.isNotEmpty()) {
+            col.addView(txt("Continue Watching", 18f, Color.WHITE, true).apply { setPadding(dp(16), dp(14), dp(16), dp(8)) })
+            val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(dp(16), 0, dp(16), 0) }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (p in prog.take(8)) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(Color.parseColor("#13131A"), Color.parseColor("#2A2A34"), 8)
+                    setPadding(dp(8), dp(8), dp(12), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(dp(220), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) }
+                }
+                val th = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBg(Color.parseColor("#1F1F28"), null, 4)
+                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(62)).apply { rightMargin = dp(10) }
+                }
+                ImgLoader.load(scope, th, p.poster)
+                card.addView(th)
+                val ctxt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                ctxt.addView(txt(p.title, 12.5f, Color.WHITE, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                val sec = p.positionMs / 1000
+                val lbl = if (p.kind == "jw" && p.type == "SHOW") "S${p.season} E${p.episode} · ${sec / 60}:${"%02d".format(sec % 60)}"
+                else if (p.kind == "anime") "EP ${p.episode} · ${sec / 60}:${"%02d".format(sec % 60)}" else "${sec / 60}:${"%02d".format(sec % 60)}"
+                ctxt.addView(txt(lbl, 11f, Color.parseColor("#B0B0BC")))
+                card.addView(ctxt)
+                card.setOnClickListener {
+                    val m = MediaItem(id = p.id, kind = p.kind, type = p.type, title = p.title, poster = p.poster)
+                    openDetail(m, autoPlay = true, targetSeason = p.season, targetEp = p.episode, resumeMs = p.positionMs)
+                }
+                row.addView(card)
+            }
+            hs.addView(row); col.addView(hs)
+        }
+
+        // Picked For You
+        val favIds = store.getFavorites().map { if (it.kind == "jw") "jw:${it.id}" else it.id }.toSet()
+        val progIds = prog.map { it.key }.toSet()
+        val fy = KomaApi.rankForYou(jwPopular, animeList, favIds, progIds, algoMode)
+        if (fy.isNotEmpty()) {
+            col.addView(txt("Picked For You", 18f, Color.WHITE, true).apply { setPadding(dp(16), dp(18), dp(16), dp(8)) })
+            val modeScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(dp(16), 0, dp(16), dp(10)) }
+            val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((mid, mlbl) in listOf("balanced" to "Balanced", "rated" to "Top Rated", "discovery" to "Hidden Gems", "fresh" to "Fresh")) {
+                modeRow.addView(pillBtn(mlbl, algoMode == mid) { algoMode = mid; renderTab("home") }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+                })
+            }
+            modeScroll.addView(modeRow); col.addView(modeScroll)
+            val fhs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(dp(16), 0, dp(16), 0) }
+            val frow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (m in fy) frow.addView(posterCard(m, 124, showMatch = true))
+            fhs.addView(frow); col.addView(fhs)
+        }
+
+        // Combined Trending
+        val mixed = mutableListOf<MediaItem>()
+        val mx = maxOf(jwPopular.size, animeList.size)
+        for (i in 0 until mx) {
+            if (i < jwPopular.size) mixed.add(jwPopular[i])
+            if (i < animeList.size) mixed.add(animeList[i])
+        }
+        renderGridSection(col, "Trending · Movies, TV & Anime", mixed)
+    }
+
+    private fun renderSearch(col: LinearLayout) {
+        col.addView(txt("Search Movies, TV & Anime", 20f, Color.WHITE, true).apply { setPadding(dp(16), dp(16), dp(16), dp(10)) })
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), 0, dp(16), dp(10))
+        }
+        val et = EditText(this).apply {
+            setText(searchQuery)
+            hint = "Stranger Things, The Matrix, One Piece..."
+            setHintTextColor(Color.parseColor("#7E7E8A"))
+            setTextColor(Color.WHITE)
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(Color.parseColor("#14141C"), Color.parseColor("#353542"), 8)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+        }
+        val run = {
+            val q = et.text.toString().trim()
+            if (q.isNotEmpty()) {
+                searchQuery = q
+                scope.launch {
+                    val jw = KomaApi.fetchJwSearch(q, 14)
+                    val an = KomaApi.fetchAnimeSearch(q, 10)
+                    val merged = mutableListOf<MediaItem>()
+                    val mx = maxOf(jw.size, an.size)
+                    for (i in 0 until mx) {
+                        if (i < jw.size) merged.add(jw[i])
+                        if (i < an.size) merged.add(an[i])
+                    }
+                    searchResults = merged
+                    renderTab("search")
+                }
+            }
+        }
+        et.setOnEditorActionListener { _, _, _ -> run(); true }
+        bar.addView(et)
+        bar.addView(pillBtn("Go", true) { run() })
+        col.addView(bar)
+
+        val qs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(dp(16), 0, dp(16), dp(12)) }
+        val qr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (q in listOf("Stranger Things", "The Matrix", "Breaking Bad", "One Piece", "Attack on Titan")) {
+            qr.addView(pillBtn(q, false) { et.setText(q); run() }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+            })
+        }
+        qs.addView(qr); col.addView(qs)
+
+        val list = if (searchResults.isNotEmpty()) searchResults else jwPopular.take(12)
+        val lbl = if (searchResults.isNotEmpty()) "Results for \"$searchQuery\"" else "Popular Right Now"
+        renderGridSection(col, lbl, list)
+    }
+
+    private fun renderMovies(col: LinearLayout) {
+        col.addView(txt("Movies & TV", 20f, Color.WHITE, true).apply { setPadding(dp(16), dp(16), dp(16), dp(10)) })
+        val fr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(16), 0, dp(16), dp(10)) }
+        for ((fid, flbl) in listOf("ALL" to "All", "MOVIE" to "Movies", "SHOW" to "TV Shows")) {
+            fr.addView(pillBtn(flbl, jwFilter == fid) { jwFilter = fid; renderTab("movies") }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+            })
+        }
+        col.addView(fr)
+        val list = when (jwFilter) {
+            "MOVIE" -> jwMovies
+            "SHOW" -> jwShows
+            else -> jwPopular
+        }
+        renderGridSection(col, "", list)
+    }
+
+    private fun renderGridSection(col: LinearLayout, title: String, items: List<MediaItem>) {
+        if (title.isNotBlank()) {
+            col.addView(txt(title, 18f, Color.WHITE, true).apply { setPadding(dp(16), dp(16), dp(16), dp(10)) })
+        }
+        if (items.isEmpty()) {
+            col.addView(txt("Nothing here yet.", 14f, Color.parseColor("#888894")).apply { setPadding(dp(16), dp(12), dp(16), dp(24)) })
+            return
+        }
+        val cols = 3
+        val cardW = ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 52).toInt() / cols
+        val grid = GridLayout(this).apply {
+            columnCount = cols
+            setPadding(dp(16), 0, dp(8), dp(20))
+        }
+        for (m in items) grid.addView(posterCard(m, cardW))
+        col.addView(grid)
+    }
+
+    private fun openDetail(initial: MediaItem, autoPlay: Boolean = false, targetSeason: Int = 1, targetEp: Int = 1, resumeMs: Long = 0L) {
+        contentFrame.removeAllViews()
+        val sv = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#060608")) }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sv.addView(col)
+        contentFrame.addView(sv)
+
+        val loading = txt("Loading details...", 14f, Color.parseColor("#A8A8B6")).apply { setPadding(dp(16), dp(24), dp(16), dp(16)) }
+        col.addView(loading)
+
+        scope.launch {
+            var item = initial
+            var seasons = listOf<SeasonItem>()
+            var animeEps = listOf<EpisodeItem>()
+            var rich = RichMeta()
+            if (initial.kind == "jw") {
+                val (full, seas) = KomaApi.fetchJwDetailsAndSeasons(initial.id)
+                if (full != null) item = full
+                seasons = seas
+                rich = KomaApi.fetchRichMeta(item)
+            } else {
+                animeEps = KomaApi.fetchAnimeEpisodes(initial.id)
+            }
+
+            if (autoPlay) {
+                val ep = if (item.kind == "jw" && item.type == "SHOW") {
+                    seasons.find { it.number == targetSeason }?.episodes?.find { it.number == targetEp }
+                        ?: seasons.firstOrNull()?.episodes?.firstOrNull()
+                } else if (item.kind == "anime") {
+                    animeEps.find { it.number == targetEp } ?: animeEps.firstOrNull()
+                } else null
+                launchPlayer(item, ep?.season ?: targetSeason, ep?.number ?: targetEp, ep?.title ?: "", ep?.id ?: "", resumeMs)
+            }
+
+            col.removeAllViews()
+            val hf = FrameLayout(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240))
+            }
+            val bg = ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            ImgLoader.load(scope, bg, item.backdrop.ifBlank { item.poster })
+            hf.addView(bg)
+            hf.addView(View(this@MainActivity).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.parseColor("#55060608"), Color.parseColor("#FF060608"))
+                )
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            })
+            hf.addView(pillBtn("← Back", false) { renderTab(activeTab) }.apply {
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = dp(14); topMargin = dp(14)
+                }
+            })
+            val titleBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, dp(16), dp(14))
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            }
+            titleBox.addView(txt(item.title, 26f, Color.WHITE, true))
+            val tele = buildString {
+                if (item.imdbScore > 0) append("IMDb ★ ${"%.1f".format(item.imdbScore)} · ")
+                if (item.tomatometer > 0) append("RT ${item.tomatometer}% · ")
+                if (item.year > 0) append("${item.year} · ")
+                if (rich.network.isNotBlank()) append("${rich.network} · ")
+                if (rich.status.isNotBlank()) append("${rich.status} · ")
+                if (item.runtime > 0) append("${item.runtime}m")
+            }.trimEnd(' ', '·')
+            titleBox.addView(txt(tele, 11.5f, Color.parseColor("#D4D4E0")))
+            hf.addView(titleBox)
+            col.addView(hf)
+
+            val body = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(24)) }
+            if (item.synopsis.isNotBlank()) body.addView(txt(item.synopsis, 13.5f, Color.parseColor("#CFCFD9")).apply { setPadding(0, 0, 0, dp(12)) })
+
+            val actions = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(14)) }
+            actions.addView(pillBtn("▶ Play Now", true) {
+                val ep = if (item.kind == "jw" && item.type == "SHOW") seasons.firstOrNull()?.episodes?.firstOrNull()
+                else if (item.kind == "anime") animeEps.firstOrNull() else null
+                launchPlayer(item, ep?.season ?: 1, ep?.number ?: 1, ep?.title ?: "", ep?.id ?: "", 0L)
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) } })
+            val favBtn = pillBtn(if (store.isFavorite(item)) "✓ Favorited" else "+ Favorite", false) {}
+            favBtn.setOnClickListener {
+                val added = store.toggleFavorite(item)
+                favBtn.text = if (added) "✓ Favorited" else "+ Favorite"
+            }
+            actions.addView(favBtn)
+            body.addView(actions)
+
+            if (rich.awards.isNotBlank()) {
+                body.addView(txt("Awards: ${rich.awards}", 12.5f, Color.parseColor("#F5D26A"), true).apply {
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = roundedBg(Color.parseColor("#17171F"), Color.parseColor("#3A3A48"), 7)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                })
+            }
+            if (rich.directors.isNotEmpty() || rich.writers.isNotEmpty()) {
+                val line = buildString {
+                    if (rich.directors.isNotEmpty()) append("Director: ${rich.directors.take(3).joinToString(", ")}")
+                    if (rich.writers.isNotEmpty()) {
+                        if (isNotEmpty()) append("  ·  ")
+                        append("Writers: ${rich.writers.take(3).joinToString(", ")}")
+                    }
+                }
+                body.addView(txt(line, 12f, Color.parseColor("#B8B8C6")).apply { setPadding(0, 0, 0, dp(12)) })
+            }
+
+            if (item.kind == "jw" && item.type == "SHOW" && seasons.isNotEmpty()) {
+                var selS = 0
+                val epBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                fun renderEps() {
+                    epBox.removeAllViews()
+                    val eps = seasons[selS].episodes
+                    for (ep in eps) {
+                        val row = pillBtn("E${ep.number} · ${ep.title}", false) {
+                            launchPlayer(item, ep.season, ep.number, ep.title, ep.id, 0L)
+                        }.apply {
+                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                        }
+                        epBox.addView(row)
+                    }
+                }
+                val sh = HorizontalScrollView(this@MainActivity).apply { isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(10)) }
+                val sr = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                seasons.forEachIndexed { idx, s ->
+                    sr.addView(pillBtn("Season ${s.number}", idx == selS) { selS = idx; renderEps() }.apply {
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+                    })
+                }
+                sh.addView(sr); body.addView(txt("Seasons & Episodes", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
+                body.addView(sh); body.addView(epBox); renderEps()
+            } else if (item.kind == "anime" && animeEps.isNotEmpty()) {
+                body.addView(txt("Episodes (${animeEps.size})", 17f, Color.WHITE, true).apply { setPadding(0, dp(4), 0, dp(8)) })
+                val g = GridLayout(this@MainActivity).apply { columnCount = 5 }
+                for (ep in animeEps.take(60)) {
+                    g.addView(pillBtn("${ep.number}", false) {
+                        launchPlayer(item, 1, ep.number, ep.title, ep.id, 0L)
+                    }.apply {
+                        layoutParams = GridLayout.LayoutParams().apply {
+                            width = dp(58); rightMargin = dp(6); bottomMargin = dp(6)
+                        }
+                    })
+                }
+                body.addView(g)
+            }
+
+            if (rich.cast.isNotEmpty()) {
+                body.addView(txt("Cast & Crew (${rich.cast.size})", 17f, Color.WHITE, true).apply { setPadding(0, dp(14), 0, dp(8)) })
+                for (cm in rich.cast.take(18)) {
+                    val cr = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(8), dp(12), dp(8))
+                        background = roundedBg(Color.parseColor("#13131A"), Color.parseColor("#272732"), 8)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                    }
+                    val av = ImageView(this@MainActivity).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = roundedBg(Color.parseColor("#252530"), null, 6)
+                        layoutParams = LinearLayout.LayoutParams(dp(42), dp(52)).apply { rightMargin = dp(12) }
+                    }
+                    ImgLoader.load(scope, av, cm.imageUrl)
+                    cr.addView(av)
+                    val ci = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                    ci.addView(txt(cm.name, 13.5f, Color.WHITE, true))
+                    ci.addView(txt(cm.character.ifBlank { cm.role }, 11.5f, Color.parseColor("#9C9CA8")))
+                    cr.addView(ci)
+                    cr.setOnClickListener {
+                        scope.launch {
+                            val (desc, bio) = KomaApi.fetchPersonBio(cm.name)
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle(cm.name)
+                                .setMessage((if (desc.isNotBlank()) "$desc\n\n" else "") + bio)
+                                .setPositiveButton("Close", null)
+                                .show()
+                        }
+                    }
+                    body.addView(cr)
+                }
+            }
+            col.addView(body)
+        }
+    }
+
+    private fun launchPlayer(m: MediaItem, season: Int, ep: Int, epTitle: String, epId: String, startMs: Long) {
+        startActivity(
+            Intent(this, PlayerActivity::class.java).apply {
+                putExtra("kind", m.kind)
+                putExtra("id", m.id)
+                putExtra("type", m.type)
+                putExtra("title", m.title)
+                putExtra("poster", m.poster)
+                putExtra("tmdbId", m.tmdbId)
+                putExtra("season", season)
+                putExtra("episode", ep)
+                putExtra("epTitle", epTitle)
+                putExtra("epId", epId)
+                putExtra("startMs", startMs)
+            }
+        )
+    }
+
+    private fun checkUpdatesQuietly() {
+        scope.launch {
+            val info = KomaApi.checkGitHubUpdate()
+            lastUpdateInfo = info
+            if (info.ok && info.updateAvailable) {
+                updateLabel.text = "● Update available: ${info.tagName} (${info.publishedAt})"
+                updateLabel.setTextColor(Color.parseColor("#7CE89B"))
+                updateBtn.text = "Update ${info.tagName}"
+                updateBtn.background = roundedBg(Color.WHITE, null, 7)
+                updateBtn.setTextColor(Color.BLACK)
+            } else if (info.ok) {
+                updateLabel.text = "✓ v${BuildConfig.VERSION_NAME} up to date (${info.tagName})"
+                updateLabel.setTextColor(Color.parseColor("#7CE89B"))
+            }
+        }
+    }
+
+    private fun openUpdateDialog(recheck: Boolean) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+            setBackgroundColor(Color.parseColor("#121218"))
+        }
+        val statusTv = txt("Checking GitHub Releases...", 12.5f, Color.parseColor("#A4A4B4"))
+        val verTv = txt("Installed: v${BuildConfig.VERSION_NAME}   ·   Repo: ${BuildConfig.GH_REPO}", 12f, Color.WHITE, true)
+        val assetTv = txt("", 11.5f, Color.parseColor("#7CE89B")).apply { setPadding(0, dp(6), 0, dp(6)) }
+        val notesTv = txt("", 12.5f, Color.parseColor("#D6D6E2")).apply { setPadding(dp(10), dp(8), dp(10), dp(8)); background = roundedBg(Color.parseColor("#0B0B0F"), Color.parseColor("#2A2A36"), 6) }
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)).apply { topMargin = dp(10) }
+        }
+        val dlBtn = Button(this).apply { text = "Download & Install APK"; isEnabled = false }
+
+        box.addView(verTv)
+        box.addView(statusTv)
+        box.addView(assetTv)
+        box.addView(ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160))
+            addView(notesTv)
+        })
+        box.addView(progress)
+        box.addView(dlBtn)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("KomaDeck Update Center")
+            .setView(box)
+            .setNeutralButton("Open GitHub") { _, _ ->
+                val u = lastUpdateInfo.htmlUrl.ifBlank { "https://github.com/${BuildConfig.GH_REPO}/releases" }
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+            }
+            .setNegativeButton("Close", null)
+            .show()
+
+        fun populate(info: UpdateInfo) {
+            if (!info.ok) {
+                statusTv.text = info.error.ifBlank { "Could not check GitHub." }
+                notesTv.text = "Check your internet connection or tap Open GitHub."
+                return
+            }
+            statusTv.text = if (info.updateAvailable) "New release ${info.tagName} available (${info.publishedAt})"
+            else "You are on the latest release (${info.tagName}, ${info.publishedAt})"
+            statusTv.setTextColor(Color.parseColor("#7CE89B"))
+            assetTv.text = if (info.assetName.isNotBlank()) "APK: ${info.assetName} · ${"%.2f".format(info.assetSize / 1048576.0)} MB · ${info.downloads} downloads"
+            else "No .apk asset attached to latest release."
+            notesTv.text = "${info.title}\n\n${info.body}"
+            dlBtn.isEnabled = info.assetUrl.isNotBlank()
+            dlBtn.text = if (info.updateAvailable) "Download & Install ${info.tagName}" else "Reinstall ${info.tagName}"
+            dlBtn.setOnClickListener {
+                dlBtn.isEnabled = false
+                progress.visibility = View.VISIBLE
+                statusTv.text = "Downloading ${info.assetName}..."
+                scope.launch {
+                    val err = KomaApi.downloadAndInstallApk(this@MainActivity, info.assetUrl, info.assetSize) { done, total ->
+                        val pct = if (total > 0) ((done * 100) / total).toInt() else 0
+                        progress.progress = pct
+                        statusTv.text = "Downloading ${"%.2f".format(done / 1048576.0)} / ${"%.2f".format(total / 1048576.0)} MB ($pct%)"
+                    }
+                    if (err != null) {
+                        statusTv.text = "Failed: $err"
+                        statusTv.setTextColor(Color.parseColor("#FF7B7B"))
+                        dlBtn.isEnabled = true
+                    } else {
+                        statusTv.text = "Installer launched!"
+                        dlg.dismiss()
+                    }
+                }
+            }
+        }
+
+        if (recheck) {
+            scope.launch {
+                val info = KomaApi.checkGitHubUpdate()
+                lastUpdateInfo = info
+                populate(info)
+            }
+        } else {
+            populate(lastUpdateInfo)
+        }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+}

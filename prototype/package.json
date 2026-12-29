@@ -1,0 +1,17 @@
+{
+  "name": "hianime-api-prototype",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx server.ts",
+    "dev": "tsx watch server.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.11",
+    "cheerio": "^1.2.0",
+    "hls.js": "^1.7.5",
+    "hono": "^4.13.18",
+    "tsx": "^4.21.0"
+  }
+}

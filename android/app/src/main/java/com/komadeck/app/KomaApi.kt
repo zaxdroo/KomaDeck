@@ -1,0 +1,854 @@
+package com.komadeck.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+
+data class MediaItem(
+    val id: String,
+    val kind: String, // "jw" | "anime"
+    val type: String, // "MOVIE" | "SHOW" | "TV"
+    val title: String,
+    val synopsis: String = "",
+    val poster: String = "",
+    val backdrop: String = "",
+    val imdbId: String = "",
+    val tmdbId: String = "",
+    val certification: String = "",
+    val year: Int = 0,
+    val runtime: Int = 0,
+    val imdbScore: Double = 0.0,
+    val tomatometer: Int = 0,
+    val genres: List<String> = emptyList(),
+    var matchPct: Int = 0,
+    var reason: String = "",
+    var algoScore: Double = 0.0
+)
+
+data class EpisodeItem(
+    val id: String,
+    val season: Int,
+    val number: Int,
+    val runtime: Int,
+    val title: String
+)
+
+data class SeasonItem(
+    val id: String,
+    val number: Int,
+    val title: String,
+    val episodes: List<EpisodeItem>
+)
+
+data class CastMember(
+    val name: String,
+    val character: String,
+    val role: String,
+    var imageUrl: String = ""
+)
+
+data class RichMeta(
+    val awards: String = "",
+    val directors: List<String> = emptyList(),
+    val writers: List<String> = emptyList(),
+    val network: String = "",
+    val status: String = "",
+    val cast: List<CastMember> = emptyList()
+)
+
+data class SubtitleOption(val label: String, val url: String)
+
+data class StreamInfo(
+    val hlsUrl: String = "",
+    val referer: String = "",
+    val origin: String = "",
+    val subtitles: List<SubtitleOption> = emptyList(),
+    val introStart: Double = 0.0,
+    val introEnd: Double = 0.0,
+    val error: String = ""
+) {
+    val ok: Boolean get() = hlsUrl.isNotEmpty() && error.isEmpty()
+}
+
+data class UpdateInfo(
+    val ok: Boolean = false,
+    val updateAvailable: Boolean = false,
+    val tagName: String = "",
+    val latestVersion: String = "",
+    val title: String = "",
+    val publishedAt: String = "",
+    val body: String = "",
+    val htmlUrl: String = "",
+    val assetName: String = "",
+    val assetUrl: String = "",
+    val assetSize: Long = 0L,
+    val downloads: Int = 0,
+    val error: String = ""
+)
+
+object KomaApi {
+    private const val UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    @Volatile private var zanixToken: String = ""
+    @Volatile private var zanixCookie: String = ""
+    @Volatile private var zanixExpires: Long = 0L
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+    private fun httpGet(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> {
+        return try {
+            val rb = Request.Builder().url(url).header("User-Agent", UA)
+            headers.forEach { (k, v) -> rb.header(k, v) }
+            httpClient.newCall(rb.build()).execute().use { resp ->
+                resp.code to (resp.body?.string() ?: "")
+            }
+        } catch (_: Exception) {
+            0 to ""
+        }
+    }
+
+    private fun httpPostJson(url: String, body: String): Pair<Int, String> {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                resp.code to (resp.body?.string() ?: "")
+            }
+        } catch (_: Exception) {
+            0 to ""
+        }
+    }
+
+    private fun stripHtml(input: String): String {
+        return input.replace(Regex("<[^>]+>"), "")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#039;", "'")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun jwImg(raw: String?, profile: String): String {
+        if (raw.isNullOrBlank()) return ""
+        val u = if (raw.startsWith("http")) raw else "https://images.justwatch.com$raw"
+        return u.replace("{profile}", profile).replace("{format}", "jpg")
+    }
+
+    private fun parseJwNode(node: JSONObject): MediaItem {
+        val c = node.optJSONObject("content") ?: JSONObject()
+        val sc = c.optJSONObject("scoring") ?: JSONObject()
+        val ext = c.optJSONObject("externalIds") ?: JSONObject()
+        val bds = c.optJSONArray("backdrops")
+        val bdUrl = if (bds != null && bds.length() > 0) bds.optJSONObject(0)?.optString("backdropUrl", "") ?: "" else ""
+        val gs = mutableListOf<String>()
+        val garr = c.optJSONArray("genres")
+        if (garr != null) {
+            for (i in 0 until garr.length()) {
+                val g = garr.optJSONObject(i) ?: continue
+                val n = g.optString("translation").ifBlank { g.optString("shortName") }
+                if (n.isNotBlank()) gs.add(n)
+            }
+        }
+        val imdb = sc.optDouble("imdbScore", 0.0).let { if (it > 0) it else sc.optDouble("tmdbScore", 0.0) }
+        return MediaItem(
+            id = node.optString("id"),
+            kind = "jw",
+            type = node.optString("objectType", "MOVIE"),
+            title = c.optString("title", "Untitled"),
+            synopsis = c.optString("shortDescription", ""),
+            poster = jwImg(c.optString("posterUrl", ""), "s332"),
+            backdrop = jwImg(bdUrl, "s1440"),
+            imdbId = ext.optString("imdbId", ""),
+            tmdbId = ext.optString("tmdbId", ""),
+            certification = c.optString("ageCertification", ""),
+            year = c.optInt("originalReleaseYear", 0),
+            runtime = c.optInt("runtime", 0),
+            imdbScore = if (imdb.isNaN()) 0.0 else imdb,
+            tomatometer = sc.optInt("tomatoMeter", 0),
+            genres = gs
+        )
+    }
+
+    suspend fun fetchJwPopular(typeFilter: String = "ALL", count: Int = 24): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val types = when (typeFilter) {
+                "MOVIE" -> "[MOVIE]"
+                "SHOW" -> "[SHOW]"
+                else -> "[MOVIE, SHOW]"
+            }
+            val payload = JSONObject().put(
+                "query",
+                """query(${"$"}c: Country!, ${"$"}l: Language!, ${"$"}n: Int!) {
+                    popularTitles(country: ${"$"}c, filter: { objectTypes: $types }, first: ${"$"}n) {
+                      edges { node { id objectType content(country: ${"$"}c, language: ${"$"}l) {
+                        title originalReleaseYear runtime shortDescription ageCertification posterUrl
+                        backdrops { backdropUrl } genres { shortName translation(language: ${"$"}l) }
+                        scoring { imdbScore tmdbScore tomatoMeter } externalIds { imdbId tmdbId }
+                      } } }
+                    } }"""
+            ).put("variables", JSONObject().put("c", "US").put("l", "en").put("n", count))
+            val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
+            if (code !in 200..299 || body.isBlank()) return@withContext emptyList()
+            val out = mutableListOf<MediaItem>()
+            try {
+                val edges = JSONObject(body).optJSONObject("data")?.optJSONObject("popularTitles")?.optJSONArray("edges") ?: return@withContext emptyList()
+                for (i in 0 until edges.length()) {
+                    val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
+                    val m = parseJwNode(node)
+                    if (m.id.isNotBlank()) out.add(m)
+                }
+            } catch (_: Exception) {}
+            out
+        }
+
+    suspend fun fetchJwSearch(q: String, count: Int = 18): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val payload = JSONObject().put(
+                "query",
+                """query(${"$"}c: Country!, ${"$"}l: Language!, ${"$"}n: Int!, ${"$"}q: String!) {
+                    popularTitles(country: ${"$"}c, filter: { searchQuery: ${"$"}q }, first: ${"$"}n) {
+                      edges { node { id objectType content(country: ${"$"}c, language: ${"$"}l) {
+                        title originalReleaseYear runtime shortDescription ageCertification posterUrl
+                        backdrops { backdropUrl } genres { shortName translation(language: ${"$"}l) }
+                        scoring { imdbScore tmdbScore tomatoMeter } externalIds { imdbId tmdbId }
+                      } } }
+                    } }"""
+            ).put("variables", JSONObject().put("c", "US").put("l", "en").put("n", count).put("q", q))
+            val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
+            if (code !in 200..299 || body.isBlank()) return@withContext emptyList()
+            val out = mutableListOf<MediaItem>()
+            try {
+                val edges = JSONObject(body).optJSONObject("data")?.optJSONObject("popularTitles")?.optJSONArray("edges") ?: return@withContext emptyList()
+                for (i in 0 until edges.length()) {
+                    val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
+                    val m = parseJwNode(node)
+                    if (m.id.isNotBlank()) out.add(m)
+                }
+            } catch (_: Exception) {}
+            out
+        }
+
+    suspend fun fetchJwDetailsAndSeasons(id: String): Pair<MediaItem?, List<SeasonItem>> =
+        withContext(Dispatchers.IO) {
+            val payload = JSONObject().put(
+                "query",
+                """query(${"$"}id: ID!, ${"$"}c: Country!, ${"$"}l: Language!) {
+                    node(id: ${"$"}id) {
+                      ... on MovieOrShow {
+                        id objectType content(country: ${"$"}c, language: ${"$"}l) {
+                          title originalReleaseYear runtime shortDescription ageCertification posterUrl
+                          backdrops { backdropUrl } genres { shortName translation(language: ${"$"}l) }
+                          scoring { imdbScore tmdbScore tomatoMeter } externalIds { imdbId tmdbId }
+                        }
+                      }
+                      ... on Show {
+                        seasons {
+                          id content(country: ${"$"}c, language: ${"$"}l) { title seasonNumber }
+                          episodes { id content(country: ${"$"}c, language: ${"$"}l) { title episodeNumber seasonNumber runtime } }
+                        }
+                      }
+                    } }"""
+            ).put("variables", JSONObject().put("id", id).put("c", "US").put("l", "en"))
+            val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
+            if (code !in 200..299 || body.isBlank()) return@withContext null to emptyList()
+            try {
+                val node = JSONObject(body).optJSONObject("data")?.optJSONObject("node") ?: return@withContext null to emptyList()
+                val m = parseJwNode(node)
+                val seasons = mutableListOf<SeasonItem>()
+                val sarr = node.optJSONArray("seasons")
+                if (sarr != null) {
+                    for (i in 0 until sarr.length()) {
+                        val s = sarr.optJSONObject(i) ?: continue
+                        val sc = s.optJSONObject("content") ?: continue
+                        val sn = sc.optInt("seasonNumber", 0)
+                        if (sn <= 0) continue
+                        val eps = mutableListOf<EpisodeItem>()
+                        val earr = s.optJSONArray("episodes")
+                        if (earr != null) {
+                            for (j in 0 until earr.length()) {
+                                val ep = earr.optJSONObject(j) ?: continue
+                                val ec = ep.optJSONObject("content") ?: continue
+                                val en = ec.optInt("episodeNumber", j + 1)
+                                eps.add(
+                                    EpisodeItem(
+                                        id = ep.optString("id"),
+                                        season = sn,
+                                        number = en,
+                                        runtime = ec.optInt("runtime", 0),
+                                        title = ec.optString("title", "Episode $en")
+                                    )
+                                )
+                            }
+                        }
+                        eps.sortBy { it.number }
+                        if (eps.isNotEmpty()) {
+                            seasons.add(SeasonItem(s.optString("id"), sn, sc.optString("title", "Season $sn"), eps))
+                        }
+                    }
+                }
+                seasons.sortBy { it.number }
+                m to seasons
+            } catch (_: Exception) {
+                null to emptyList()
+            }
+        }
+
+    suspend fun fetchRichMeta(m: MediaItem): RichMeta = withContext(Dispatchers.IO) {
+        val castMap = linkedMapOf<String, CastMember>()
+        var awards = ""
+        val directors = mutableListOf<String>()
+        val writers = mutableListOf<String>()
+        var network = ""
+        var status = ""
+
+        fun upsert(name: String, ch: String, role: String, img: String) {
+            if (name.isBlank()) return
+            val k = name.lowercase()
+            val ex = castMap[k]
+            if (ex != null) {
+                if (ex.imageUrl.isBlank() && img.isNotBlank()) ex.imageUrl = img
+            } else {
+                castMap[k] = CastMember(name, ch, role, img)
+            }
+        }
+
+        if (m.type == "SHOW" && m.imdbId.isNotBlank()) {
+            val (c1, b1) = httpGet("https://api.tvmaze.com/lookup/shows?imdb=${enc(m.imdbId)}")
+            if (c1 in 200..299 && b1.isNotBlank()) {
+                val tvId = try { JSONObject(b1).optInt("id", 0) } catch (_: Exception) { 0 }
+                if (tvId > 0) {
+                    val (c2, b2) = httpGet("https://api.tvmaze.com/shows/$tvId?embed[]=cast")
+                    if (c2 in 200..299 && b2.isNotBlank()) {
+                        try {
+                            val d = JSONObject(b2)
+                            status = d.optString("status", "")
+                            network = d.optJSONObject("network")?.optString("name", "")
+                                ?: d.optJSONObject("webChannel")?.optString("name", "") ?: ""
+                            val ca = d.optJSONObject("_embedded")?.optJSONArray("cast")
+                            if (ca != null) {
+                                for (i in 0 until ca.length()) {
+                                    val ce = ca.optJSONObject(i) ?: continue
+                                    val person = ce.optJSONObject("person") ?: continue
+                                    var img = person.optJSONObject("image")?.optString("medium", "") ?: ""
+                                    if (img.startsWith("http://")) img = "https://" + img.substring(7)
+                                    upsert(
+                                        person.optString("name", ""),
+                                        ce.optJSONObject("character")?.optString("name", "") ?: "",
+                                        "ACTOR",
+                                        img
+                                    )
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+
+        if (m.kind == "jw" && m.id.isNotBlank()) {
+            val payload = JSONObject().put(
+                "query",
+                """query(${"$"}id: ID!, ${"$"}c: Country!, ${"$"}l: Language!) {
+                    node(id: ${"$"}id) { ... on MovieOrShow { content(country: ${"$"}c, language: ${"$"}l) {
+                      credits { role name characterName } } } } }"""
+            ).put("variables", JSONObject().put("id", m.id).put("c", "US").put("l", "en"))
+            val (code, body) = httpPostJson("https://apis.justwatch.com/graphql", payload.toString())
+            if (code in 200..299 && body.isNotBlank()) {
+                try {
+                    val cr = JSONObject(body).optJSONObject("data")?.optJSONObject("node")
+                        ?.optJSONObject("content")?.optJSONArray("credits")
+                    if (cr != null) {
+                        for (i in 0 until cr.length()) {
+                            val o = cr.optJSONObject(i) ?: continue
+                            val role = o.optString("role", "")
+                            val name = o.optString("name", "")
+                            when (role) {
+                                "DIRECTOR" -> if (name.isNotBlank() && !directors.contains(name)) directors.add(name)
+                                "WRITER" -> if (name.isNotBlank() && !writers.contains(name)) writers.add(name)
+                                else -> if (castMap.size < 24) upsert(name, o.optString("characterName", ""), role, "")
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        if (m.imdbId.isNotBlank()) {
+            val kind = if (m.type == "SHOW") "series" else "movie"
+            val (code, body) = httpGet("https://v3-cinemeta.strem.io/meta/$kind/${enc(m.imdbId)}.json")
+            if (code in 200..299 && body.isNotBlank()) {
+                try {
+                    val meta = JSONObject(body).optJSONObject("meta")
+                    if (meta != null) {
+                        awards = meta.optString("awards", "")
+                        val da = meta.optJSONArray("director")
+                        if (da != null) for (i in 0 until da.length()) {
+                            val d = da.optString(i)
+                            if (d.isNotBlank() && !directors.contains(d)) directors.add(d)
+                        }
+                        val wa = meta.optJSONArray("writer")
+                        if (wa != null) for (i in 0 until wa.length()) {
+                            val w = wa.optString(i)
+                            if (w.isNotBlank() && !writers.contains(w)) writers.add(w)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        // Batch Wikipedia portraits for top cast lacking images
+        val missing = castMap.values.filter { it.imageUrl.isBlank() }.take(16).map { it.name }
+        if (missing.isNotEmpty()) {
+            val wu = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(missing.joinToString("|"))}&prop=pageimages&pithumbsize=240&redirects=1&format=json"
+            val (wc, wb) = httpGet(wu, mapOf("User-Agent" to "KomaDeck/${BuildConfig.VERSION_NAME} (Android)"))
+            if (wc in 200..299 && wb.isNotBlank()) {
+                try {
+                    val pages = JSONObject(wb).optJSONObject("query")?.optJSONObject("pages")
+                    if (pages != null) {
+                        val keys = pages.keys()
+                        while (keys.hasNext()) {
+                            val pg = pages.optJSONObject(keys.next()) ?: continue
+                            val pt = pg.optString("title", "").lowercase()
+                            val src = pg.optJSONObject("thumbnail")?.optString("source", "") ?: ""
+                            if (pt.isNotBlank() && src.isNotBlank()) castMap[pt]?.let { if (it.imageUrl.isBlank()) it.imageUrl = src }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        RichMeta(awards, directors, writers, network, status, castMap.values.take(24))
+    }
+
+    suspend fun fetchPersonBio(name: String): Pair<String, String> = withContext(Dispatchers.IO) {
+        val slug = name.replace(' ', '_')
+        val (c, b) = httpGet(
+            "https://en.wikipedia.org/api/rest_v1/page/summary/${enc(slug)}",
+            mapOf("User-Agent" to "KomaDeck/${BuildConfig.VERSION_NAME} (Android)")
+        )
+        if (c in 200..299 && b.isNotBlank()) {
+            try {
+                val j = JSONObject(b)
+                return@withContext j.optString("description", "") to j.optString("extract", "No biography available.")
+            } catch (_: Exception) {}
+        }
+        "" to "No biography summary found."
+    }
+
+    suspend fun resolveCinemaStream(type: String, tmdbId: String, season: Int, ep: Int): StreamInfo =
+        withContext(Dispatchers.IO) {
+            if (tmdbId.isBlank()) return@withContext StreamInfo(error = "No TMDB ID available.")
+            val apiUrl = if (type == "SHOW") "https://vixsrc.to/api/tv/$tmdbId/$season/$ep"
+            else "https://vixsrc.to/api/movie/$tmdbId"
+            val (c1, b1) = httpGet(apiUrl, mapOf("Referer" to "https://vixsrc.to/", "Origin" to "https://vixsrc.to"))
+            if (c1 !in 200..299) return@withContext StreamInfo(error = "VixSrc lookup HTTP $c1")
+            val srcPath = try { JSONObject(b1).optString("src", "") } catch (_: Exception) { "" }
+            if (srcPath.isBlank()) return@withContext StreamInfo(error = "Title unavailable on VixSrc.")
+
+            val pageUrl = if (srcPath.startsWith("http")) srcPath else "https://vixsrc.to$srcPath"
+            val (c2, html) = httpGet(pageUrl, mapOf("Referer" to "https://vixsrc.to/"))
+            if (c2 !in 200..299) return@withContext StreamInfo(error = "VixSrc embed HTTP $c2")
+
+            val tok = Regex("""token["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+            val exp = Regex("""expires["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+            val pl = Regex("""url\s*:\s*["'](https://vixsrc\.to/playlist/[^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+            val asn = Regex("""asn["']\s*:\s*["']([^"']*)""").find(html)?.groupValues?.get(1) ?: ""
+            if (tok.isBlank() || exp.isBlank() || pl.isBlank()) {
+                return@withContext StreamInfo(error = "VixSrc token unavailable.")
+            }
+            val sep = if (pl.contains('?')) "&" else "?"
+            var hls = "${pl}${sep}token=$tok&expires=$exp&asn=$asn"
+            if (html.contains("window.canPlayFHD = true") || html.contains("canPlayFHD=true")) {
+                hls += "&h=1"
+            }
+
+            val subs = mutableListOf<SubtitleOption>()
+            val subApi = if (type == "SHOW") "https://sub.vdrk.site/v2/tv/$tmdbId/$season/$ep"
+            else "https://sub.vdrk.site/v2/movie/$tmdbId"
+            val (sc, sb) = httpGet(subApi, mapOf("Referer" to "https://vidrock.net/"))
+            if (sc in 200..299 && sb.isNotBlank()) {
+                try {
+                    val arr = JSONArray(sb)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val f = o.optString("file", "")
+                        if (f.isNotBlank()) subs.add(SubtitleOption(o.optString("label", "Subtitles"), f))
+                    }
+                } catch (_: Exception) {}
+            }
+            StreamInfo(hlsUrl = hls, referer = pageUrl, origin = "https://vixsrc.to", subtitles = subs)
+        }
+
+    private fun ensureZanixSession(force: Boolean = false): Boolean {
+        if (!force && zanixToken.isNotBlank() && System.currentTimeMillis() < zanixExpires) return true
+        return try {
+            val req = Request.Builder().url("https://zanix.tr/home")
+                .header("User-Agent", UA).header("Referer", "https://zanix.tr/home").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val html = resp.body?.string() ?: return false
+                val tok = Regex("""window\.AJAX_TOKEN\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1) ?: return false
+                zanixToken = tok
+                zanixCookie = resp.headers("Set-Cookie").joinToString("; ") { it.substringBefore(";") }
+                zanixExpires = System.currentTimeMillis() + 7 * 60 * 1000L
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun zanixAjax(path: String): String {
+        for (attempt in 0..1) {
+            if (!ensureZanixSession(attempt > 0)) return ""
+            val hdrs = mutableMapOf(
+                "Accept" to "application/json",
+                "Referer" to "https://zanix.tr/home",
+                "X-Requested-With" to "XMLHttpRequest",
+                "X-Page-Token" to zanixToken
+            )
+            if (zanixCookie.isNotBlank()) hdrs["Cookie"] = zanixCookie
+            val (code, body) = httpGet("https://zanix.tr$path", hdrs)
+            if (code in 200..299) return body
+            if (code != 401 && code != 403) break
+        }
+        return ""
+    }
+
+    private fun parseZanixCards(html: String, limit: Int): List<MediaItem> {
+        val out = mutableListOf<MediaItem>()
+        val seen = mutableSetOf<String>()
+        val re = Regex("""<div class="flw-item"[\s\S]*?<img[^>]+data-src="([^"]+)"[\s\S]*?<a[^>]+href="/([^"?#]+)"[^>]*title="([^"]+)"""")
+        for (m in re.findAll(html)) {
+            if (out.size >= limit) break
+            var img = stripHtml(m.groupValues[1])
+            var href = m.groupValues[2]
+            val title = stripHtml(m.groupValues[3])
+            if (href.startsWith("watch/")) href = href.substring(6)
+            href = href.substringBefore('?')
+            if (href.isBlank() || title.isBlank() || !seen.add(href)) continue
+            if (img.startsWith("//")) img = "https:$img"
+            else if (img.startsWith("/")) img = "https://zanix.tr$img"
+            out.add(MediaItem(id = href, kind = "anime", type = "TV", title = title, poster = img, genres = listOf("Anime")))
+        }
+        return out
+    }
+
+    suspend fun fetchAnimeTrending(limit: Int = 18): List<MediaItem> = withContext(Dispatchers.IO) {
+        val (c, html) = httpGet("https://zanix.tr/home", mapOf("Referer" to "https://zanix.tr/"))
+        if (c !in 200..299) return@withContext emptyList()
+        val out = mutableListOf<MediaItem>()
+        val seen = mutableSetOf<String>()
+        val ti = html.indexOf("Top 10")
+        if (ti >= 0) {
+            val sub = html.substring(ti, min(html.length, ti + 18000))
+            val re = Regex("""<li[^>]*>[\s\S]*?<img[^>]+data-src="([^"]+)"[\s\S]*?<a[^>]+href="/([^"?#]+)"[^>]*title="([^"]+)"""")
+            for (m in re.findAll(sub)) {
+                if (out.size >= limit) break
+                var img = stripHtml(m.groupValues[1])
+                var href = m.groupValues[2]
+                val title = stripHtml(m.groupValues[3])
+                if (href.startsWith("watch/")) href = href.substring(6)
+                href = href.substringBefore('?')
+                if (href.isBlank() || !img.contains("poster") || !seen.add(href)) continue
+                if (img.startsWith("//")) img = "https:$img"
+                else if (img.startsWith("/")) img = "https://zanix.tr$img"
+                out.add(MediaItem(id = href, kind = "anime", type = "TV", title = title, poster = img, genres = listOf("Anime")))
+            }
+        }
+        for (m in parseZanixCards(html, limit + 10)) {
+            if (out.size >= limit) break
+            if (seen.add(m.id)) out.add(m)
+        }
+        out
+    }
+
+    suspend fun fetchAnimeSearch(q: String, limit: Int = 16): List<MediaItem> = withContext(Dispatchers.IO) {
+        val (c, html) = httpGet("https://zanix.tr/search?keyword=${enc(q)}", mapOf("Referer" to "https://zanix.tr/home"))
+        if (c !in 200..299) return@withContext emptyList()
+        parseZanixCards(html, limit)
+    }
+
+    suspend fun fetchAnimeEpisodes(slug: String): List<EpisodeItem> = withContext(Dispatchers.IO) {
+        val numId = slug.substringAfterLast('-').takeIf { it.all(Char::isDigit) } ?: slug
+        val body = zanixAjax("/ajax/episodes?id=${enc(numId)}")
+        if (body.isBlank()) return@withContext emptyList()
+        val out = mutableListOf<EpisodeItem>()
+        try {
+            val j = JSONObject(body)
+            val arr = j.optJSONArray("episodes")
+            if (arr != null && arr.length() > 0) {
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    val id = e.optString("id").ifBlank { e.optString("episodeId") }
+                    val num = e.optInt("number", e.optInt("episodeNumber", i + 1))
+                    if (id.isNotBlank()) out.add(EpisodeItem(id, 1, num, 24, e.optString("title", "Episode $num")))
+                }
+                return@withContext out
+            }
+            val html = j.optString("result", "")
+            val re = Regex("""<a[^>]+data-id="([^"]+)"[^>]+data-number="([^"]+)"[^>]*title="([^"]*)"""")
+            for (m in re.findAll(html)) {
+                val n = m.groupValues[2].toIntOrNull() ?: (out.size + 1)
+                val t = stripHtml(m.groupValues[3]).ifBlank { "Episode $n" }
+                out.add(EpisodeItem(m.groupValues[1], 1, n, 24, t))
+            }
+        } catch (_: Exception) {}
+        out
+    }
+
+    suspend fun resolveAnimeStream(epId: String, audioType: String = "sub"): StreamInfo =
+        withContext(Dispatchers.IO) {
+            val body = zanixAjax("/ajax/server?ep=${enc(epId)}")
+            if (body.isBlank()) return@withContext StreamInfo(error = "Failed to load anime servers.")
+            var embedUrl = ""
+            var fallback = ""
+            try {
+                val j = JSONObject(body)
+                fun scan(arr: JSONArray?) {
+                    if (arr == null) return
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optJSONObject(i) ?: continue
+                        val u = s.optString("iframe").ifBlank { s.optString("link").ifBlank { s.optString("url") } }
+                        if (u.contains("novuscloud.buzz")) {
+                            val st = s.optString("type", audioType).lowercase()
+                            if (st == audioType && embedUrl.isBlank()) embedUrl = u
+                            if (fallback.isBlank()) fallback = u
+                        }
+                    }
+                }
+                scan(j.optJSONArray("servers"))
+                if (embedUrl.isBlank()) scan(j.optJSONArray(audioType))
+                if (embedUrl.isBlank()) scan(j.optJSONArray("sub"))
+                if (embedUrl.isBlank()) scan(j.optJSONArray("dub"))
+                if (embedUrl.isBlank() && fallback.isBlank()) {
+                    fallback = Regex("""https://novuscloud\.buzz/[^"'\s<>]+""").find(j.optString("result", ""))?.value ?: ""
+                }
+            } catch (_: Exception) {}
+            if (embedUrl.isBlank()) embedUrl = fallback
+            if (embedUrl.isBlank()) return@withContext StreamInfo(error = "No direct stream available.")
+
+            val (ec, eHtml) = httpGet(embedUrl, mapOf("Referer" to "https://zanix.tr/"))
+            if (ec !in 200..299) return@withContext StreamInfo(error = "Embed HTTP $ec")
+            var srcUrl = Regex("""var\s+sourcesUrl\s*=\s*['"]([^'"]+)['"]""").find(eHtml)?.groupValues?.get(1) ?: ""
+            if (srcUrl.isBlank()) return@withContext StreamInfo(error = "sourcesUrl not found.")
+            if (!srcUrl.startsWith("http")) {
+                val orig = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.get(1) ?: ""
+                srcUrl = orig + (if (srcUrl.startsWith("/")) "" else "/") + srcUrl
+            }
+            val (sc, sb) = httpGet(srcUrl, mapOf("Accept" to "application/json", "Referer" to embedUrl))
+            if (sc !in 200..299) return@withContext StreamInfo(error = "sourcesUrl HTTP $sc")
+            try {
+                val sj = JSONObject(sb)
+                val hls = sj.optJSONArray("sources")?.optJSONObject(0)?.optString("file", "")
+                    ?: sj.optJSONObject("link")?.optString("file", "") ?: ""
+                val intro = sj.optJSONObject("intro")
+                val subs = mutableListOf<SubtitleOption>()
+                val tracks = sj.optJSONArray("tracks")
+                if (tracks != null) {
+                    for (i in 0 until tracks.length()) {
+                        val t = tracks.optJSONObject(i) ?: continue
+                        val k = t.optString("kind", "")
+                        val f = t.optString("file", "")
+                        if ((k == "captions" || k == "subtitles") && f.isNotBlank()) {
+                            subs.add(SubtitleOption(t.optString("label", "English"), f))
+                        }
+                    }
+                }
+                if (hls.isBlank()) StreamInfo(error = "Empty HLS stream.")
+                else StreamInfo(
+                    hlsUrl = hls,
+                    referer = embedUrl,
+                    subtitles = subs,
+                    introStart = intro?.optDouble("start", 0.0) ?: 0.0,
+                    introEnd = intro?.optDouble("end", 0.0) ?: 0.0
+                )
+            } catch (_: Exception) {
+                StreamInfo(error = "Invalid stream response.")
+            }
+        }
+
+    fun rankForYou(jwPool: List<MediaItem>, animePool: List<MediaItem>, favIds: Set<String>, progressIds: Set<String>, mode: String): List<MediaItem> {
+        val genreW = mutableMapOf<String, Double>()
+        val seen = favIds + progressIds
+        val pool = jwPool + animePool
+        for (m in pool) {
+            val k = if (m.kind == "jw") "jw:${m.id}" else m.id
+            val w = if (favIds.contains(k)) 3.0 else if (progressIds.contains(k)) 2.2 else 0.0
+            if (w > 0) m.genres.forEach { g -> genreW[g.lowercase()] = (genreW[g.lowercase()] ?: 0.0) + w }
+        }
+        val topG = genreW.values.maxOrNull() ?: 1.0
+        return pool.mapIndexed { idx, src ->
+            val m = src.copy()
+            val q = ((if (m.imdbScore > 0) m.imdbScore else 7.4) / 10.0).coerceIn(0.2, 1.0)
+            val fresh = if (m.year > 0) (1.0 - (2026.0 - m.year) / 14.0).coerceIn(0.0, 1.0) else 0.5
+            val pop = (1.0 - (idx % 28) / 28.0).coerceIn(0.0, 1.0)
+            var gs = 0.0
+            var matched = ""
+            for (g in m.genres) {
+                val gw = genreW[g.lowercase()] ?: 0.0
+                if (gw > 0) {
+                    gs += gw
+                    matched = if (matched.isEmpty()) g else if (!matched.contains(" · ")) "$matched · $g" else matched
+                }
+            }
+            val gn = if (genreW.isEmpty()) 0.55 else (gs / max(1.0, topG * 1.4)).coerceAtMost(1.0)
+            val total = when (mode) {
+                "rated" -> q * 0.65 + gn * 0.25 + fresh * 0.10
+                "discovery" -> gn * 0.40 + q * 0.30 + (1.0 - pop) * 0.30
+                "fresh" -> fresh * 0.55 + gn * 0.25 + q * 0.20
+                else -> gn * 0.44 + q * 0.28 + fresh * 0.14 + pop * 0.14
+            }
+            val key = if (m.kind == "jw") "jw:${m.id}" else m.id
+            m.algoScore = max(0.05, total - if (seen.contains(key)) 0.28 else 0.0)
+            m.matchPct = (56.0 + min(1.0, total) * 43.0).toInt().coerceIn(60, 99)
+            m.reason = when {
+                matched.isNotBlank() -> matched
+                mode == "fresh" && m.year >= 2025 -> "New ${m.year}"
+                mode == "discovery" && pop < 0.65 -> "Hidden gem"
+                m.imdbScore >= 7.8 -> "IMDb ${"%.1f".format(m.imdbScore)}"
+                m.kind == "anime" -> "Anime pick"
+                m.year > 0 -> m.year.toString()
+                else -> "Top pick"
+            }
+            m
+        }.sortedByDescending { it.algoScore }.take(14)
+    }
+
+    private fun semver(v: String): List<Int> {
+        val parts = v.removePrefix("v").removePrefix("V").split('.').mapNotNull {
+            Regex("^\\d+").find(it)?.value?.toIntOrNull()
+        }.toMutableList()
+        while (parts.size < 3) parts.add(0)
+        return parts.take(3)
+    }
+
+    private fun isNewer(latest: String, current: String): Boolean {
+        val a = semver(latest); val b = semver(current)
+        for (i in 0..2) if (a[i] != b[i]) return a[i] > b[i]
+        return false
+    }
+
+    suspend fun checkGitHubUpdate(): UpdateInfo = withContext(Dispatchers.IO) {
+        val url = "https://api.github.com/repos/${BuildConfig.GH_REPO}/releases/latest"
+        val (code, body) = httpGet(url, mapOf("Accept" to "application/vnd.github+json", "User-Agent" to "KomaDeck/${BuildConfig.VERSION_NAME}"))
+        if (code == 404) return@withContext UpdateInfo(error = "No releases published on GitHub yet.")
+        if (code !in 200..299 || body.isBlank()) return@withContext UpdateInfo(error = "GitHub HTTP $code")
+        return@withContext try {
+            val j = JSONObject(body)
+            val tag = j.optString("tag_name", "")
+            var assetName = ""; var assetUrl = ""; var assetSize = 0L; var downloads = 0
+            val assets = j.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val nm = a.optString("name", "")
+                    if (nm.endsWith(".apk", ignoreCase = true)) {
+                        assetName = nm
+                        assetUrl = a.optString("browser_download_url", "")
+                        assetSize = a.optLong("size", 0L)
+                        downloads = a.optInt("download_count", 0)
+                        break
+                    }
+                }
+            }
+            UpdateInfo(
+                ok = true,
+                updateAvailable = tag.isNotBlank() && isNewer(tag, BuildConfig.VERSION_NAME),
+                tagName = tag,
+                latestVersion = tag.removePrefix("v").removePrefix("V"),
+                title = j.optString("name", tag),
+                publishedAt = j.optString("published_at", "").take(10),
+                body = j.optString("body", "No release notes provided."),
+                htmlUrl = j.optString("html_url", "https://github.com/${BuildConfig.GH_REPO}/releases"),
+                assetName = assetName,
+                assetUrl = assetUrl,
+                assetSize = assetSize,
+                downloads = downloads
+            )
+        } catch (e: Exception) {
+            UpdateInfo(error = e.message ?: "Parse error")
+        }
+    }
+
+    suspend fun downloadAndInstallApk(
+        ctx: Context,
+        url: String,
+        expectedSize: Long,
+        onProgress: (Long, Long) -> Unit
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
+            val dest = File(dir, "KomaDeck-update.apk")
+            val req = Request.Builder().url(url).header("User-Agent", "KomaDeck/${BuildConfig.VERSION_NAME}").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext "Download HTTP ${resp.code}"
+                val total = resp.body?.contentLength()?.takeIf { it > 0 } ?: expectedSize
+                val input = resp.body?.byteStream() ?: return@withContext "Empty response"
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(32768)
+                    var done = 0L
+                    var last = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        if (now - last > 100 || (total > 0 && done >= total)) {
+                            last = now
+                            withContext(Dispatchers.Main) { onProgress(done, total) }
+                        }
+                    }
+                }
+            }
+            if (dest.length() < 100 * 1024) return@withContext "Downloaded APK is invalid."
+            val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", dest)
+            } else {
+                Uri.fromFile(dest)
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            withContext(Dispatchers.Main) { ctx.startActivity(intent) }
+            null
+        } catch (e: Exception) {
+            e.message ?: "Update install failed."
+        }
+    }
+}

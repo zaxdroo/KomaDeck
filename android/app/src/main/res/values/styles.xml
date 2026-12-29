@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KomaDeck" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#FFFFFF</item>
+        <item name="colorPrimaryVariant">#CFCFD8</item>
+        <item name="colorOnPrimary">#050506</item>
+        <item name="colorSecondary">#7CE89B</item>
+        <item name="android:windowBackground">#060608</item>
+        <item name="android:statusBarColor">#060608</item>
+        <item name="android:navigationBarColor">#0A0A0E</item>
+    </style>
+
+    <style name="Theme.KomaDeck.Fullscreen" parent="Theme.KomaDeck">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+    </style>
+</resources>

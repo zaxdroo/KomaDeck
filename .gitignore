@@ -1,0 +1,30 @@
+# Build outputs & binaries (distributed via GitHub Releases)
+desktop/*.exe
+desktop/*.obj
+desktop/*.res
+desktop/data/
+android/KomaDeck-android.apk
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.lnk
+
+# Node / prototype runtime artifacts & personal profile data
+prototype/node_modules/
+prototype/data/store.json
+prototype/data/*.tmp
+prototype/.env*
+
+# Third-party reference clones (not part of KomaDeck source)
+hianime-api/
+cinepro-core/
+nuvio-addon/
+pstream-providers/
+webstreamr/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
