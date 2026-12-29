@@ -25,6 +25,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +39,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: KomaStore
     private lateinit var contentFrame: FrameLayout
     private lateinit var navBar: LinearLayout
+    private lateinit var updateStrip: LinearLayout
+    private lateinit var updateDivider: View
     private lateinit var updateLabel: TextView
     private lateinit var updateBtn: TextView
 
@@ -103,9 +108,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildRootUi() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#060608"))
+        }
+        // Respect Android status bar, camera cutout, and bottom gesture/navigation bar!
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
 
         contentFrame = FrameLayout(this).apply {
@@ -113,30 +127,33 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(contentFrame)
 
-        // Detailed bottom Update Bar anchored above navigation tabs
-        val updStrip = LinearLayout(this).apply {
+        // Update strip stays HIDDEN unless an actual newer release is available on GitHub
+        updateDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#24242E"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        }
+        root.addView(updateDivider)
+
+        updateStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#0D0D13"))
             setPadding(dp(12), dp(7), dp(12), dp(7))
+            visibility = View.GONE
         }
-        val divider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#24242E"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
-        }
-        root.addView(divider)
 
-        updateLabel = txt("KomaDeck v${BuildConfig.VERSION_NAME} · ${BuildConfig.GH_REPO}", 11f, Color.parseColor("#A4A4B2")).apply {
+        updateLabel = txt("Update available", 11.5f, Color.parseColor("#7CE89B")).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
         }
-        updateBtn = pillBtn("Check Updates", false) { openUpdateDialog(true) }.apply {
+        updateBtn = pillBtn("Update", true) { openUpdateDialog(false) }.apply {
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
-        updStrip.addView(updateLabel)
-        updStrip.addView(updateBtn)
-        root.addView(updStrip)
+        updateStrip.addView(updateLabel)
+        updateStrip.addView(updateBtn)
+        root.addView(updateStrip)
 
         // Bottom Navigation Bar
         navBar = LinearLayout(this).apply {
@@ -690,11 +707,11 @@ class MainActivity : AppCompatActivity() {
                 updateLabel.text = "● Update available: ${info.tagName} (${info.publishedAt})"
                 updateLabel.setTextColor(Color.parseColor("#7CE89B"))
                 updateBtn.text = "Update ${info.tagName}"
-                updateBtn.background = roundedBg(Color.WHITE, null, 7)
-                updateBtn.setTextColor(Color.BLACK)
-            } else if (info.ok) {
-                updateLabel.text = "✓ v${BuildConfig.VERSION_NAME} up to date (${info.tagName})"
-                updateLabel.setTextColor(Color.parseColor("#7CE89B"))
+                updateDivider.visibility = View.VISIBLE
+                updateStrip.visibility = View.VISIBLE
+            } else {
+                updateDivider.visibility = View.GONE
+                updateStrip.visibility = View.GONE
             }
         }
     }

@@ -90,8 +90,10 @@ public:
         if (accept_thr.joinable()) accept_thr.join();
         for (auto& t : prefetch_workers) if (t.joinable()) t.join();
         prefetch_workers.clear();
+        // Wait for any active detached client handlers to finish before clearing state
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            std::unique_lock<std::mutex> lk(mtx);
+            client_cv.wait_for(lk, std::chrono::seconds(4), [&]() { return active_clients.load() == 0; });
             seg_cache.clear();
             seg_lru.clear();
             inflight.clear();
@@ -129,6 +131,8 @@ private:
 
     std::mutex mtx;
     std::condition_variable cv;
+    std::condition_variable client_cv;
+    std::atomic<int> active_clients{ 0 };
     std::map<std::string, CachedSeg> seg_cache;
     std::deque<std::string> seg_lru;
     std::set<std::string> inflight;
@@ -468,7 +472,15 @@ private:
         while (running) {
             SOCKET cli = accept(srv, nullptr, nullptr);
             if (cli == INVALID_SOCKET) break;
-            std::thread([this, cli]() { handle_client(cli); }).detach();
+            active_clients.fetch_add(1);
+            std::thread([this, cli]() {
+                if (running) handle_client(cli);
+                else closesocket(cli);
+                if (active_clients.fetch_sub(1) == 1) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    client_cv.notify_all();
+                }
+            }).detach();
         }
     }
 };

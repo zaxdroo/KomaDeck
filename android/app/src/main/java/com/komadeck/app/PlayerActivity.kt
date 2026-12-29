@@ -26,6 +26,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -34,6 +35,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +53,9 @@ class PlayerActivity : AppCompatActivity() {
     private var isFullscreen = true
     private var currentSubLabel = "English"
     private var audioType = "sub"
+    private var audioPickedOnce = false
+    private var didSeekResume = false
+    private var retriedNoSubs = false
     private var statusText: TextView? = null
     private var skipIntroBtn: TextView? = null
     private var qualityBtn: TextView? = null
@@ -255,12 +260,16 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun mountExoPlayer(st: StreamInfo) {
+        if (isFinishing || isDestroyed) return
         player?.release()
+        audioPickedOnce = false
+        didSeekResume = false
+        retriedNoSubs = false
 
         val dsFactory = OkHttpDataSource.Factory(KomaApi.httpClient)
             .setDefaultRequestProperties(
                 buildMap {
-                    put("Referer", st.referer)
+                    if (st.referer.isNotBlank()) put("Referer", st.referer)
                     if (st.origin.isNotBlank()) put("Origin", st.origin)
                     put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 }
@@ -272,9 +281,16 @@ class PlayerActivity : AppCompatActivity() {
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        val exo = ExoPlayer.Builder(this)
-            .setLoadControl(loadControl)
-            .build()
+        val exo = try {
+            ExoPlayer.Builder(this)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+                .setLoadControl(loadControl)
+                .build()
+        } catch (e: Exception) {
+            statusText?.visibility = View.VISIBLE
+            statusText?.text = "Player init error: ${e.message}"
+            return
+        }
 
         // Prefer English audio + configured quality ceiling
         val tsp = exo.trackSelectionParameters.buildUpon()
@@ -288,14 +304,19 @@ class PlayerActivity : AppCompatActivity() {
         }
         exo.trackSelectionParameters = tsp.build()
 
-        val subConfigs = st.subtitles.map { s ->
-            val isEng = s.label.lowercase().startsWith("english")
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
-                .setMimeType(if (s.url.contains(".srt")) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT)
-                .setLanguage(if (isEng) "en" else s.label.take(3).lowercase())
-                .setLabel(s.label)
-                .setSelectionFlags(if (isEng) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
+        val subConfigs = st.subtitles.mapNotNull { s ->
+            try {
+                if (s.url.isBlank()) return@mapNotNull null
+                val isEng = s.label.lowercase().startsWith("english")
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
+                    .setMimeType(if (s.url.contains(".srt", ignoreCase = true)) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT)
+                    .setLanguage(if (isEng) "en" else s.label.take(3).lowercase())
+                    .setLabel(s.label)
+                    .setSelectionFlags(if (isEng) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            } catch (_: Exception) {
+                null
+            }
         }
 
         val item = MediaItem.Builder()
@@ -304,25 +325,42 @@ class PlayerActivity : AppCompatActivity() {
             .setSubtitleConfigurations(subConfigs)
             .build()
 
-        val source = HlsMediaSource.Factory(dsFactory).createMediaSource(item)
-        exo.setMediaSource(source)
-        exo.playbackParameters = PlaybackParameters(store.speedPref)
-        exo.playWhenReady = true
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY && startMs > 2000L) {
+                if (state == Player.STATE_READY && !didSeekResume && startMs > 2000L) {
+                    didSeekResume = true
                     exo.seekTo(startMs)
-                    startMs = 0L
+                }
+                if (state == Player.STATE_READY) {
+                    statusText?.visibility = View.GONE
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // Retry once without external subtitles if a subtitle track triggered a parse/HTTP error
+                if (!retriedNoSubs && st.subtitles.isNotEmpty()) {
+                    retriedNoSubs = true
+                    statusText?.visibility = View.VISIBLE
+                    statusText?.text = "Retrying without external subtitles..."
+                    val fallback = MediaItem.Builder().setUri(st.hlsUrl).setMimeType(MimeTypes.APPLICATION_M3U8).build()
+                    exo.setMediaSource(HlsMediaSource.Factory(dsFactory).createMediaSource(fallback))
+                    exo.prepare()
+                    exo.playWhenReady = true
+                } else {
+                    statusText?.visibility = View.VISIBLE
+                    statusText?.text = "Stream error: ${error.localizedMessage ?: error.errorCodeName}"
                 }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                // Ensure English audio is picked if present
+                if (audioPickedOnce || kind != "jw") return
                 for (g in tracks.groups) {
                     if (g.type == C.TRACK_TYPE_AUDIO) {
                         for (i in 0 until g.length) {
+                            if (!g.isTrackSupported(i)) continue
                             val fmt = g.getTrackFormat(i)
-                            if (fmt.language?.startsWith("en") == true && kind == "jw") {
+                            if (fmt.language?.startsWith("en", ignoreCase = true) == true) {
+                                audioPickedOnce = true
                                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                     .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
                                     .build()
@@ -333,10 +371,21 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
         })
-        exo.prepare()
-        player = exo
-        playerView.player = exo
-        handler.post(tickRunnable)
+        try {
+            val source = DefaultMediaSourceFactory(dsFactory).createMediaSource(item)
+            exo.setMediaSource(source)
+            exo.playbackParameters = PlaybackParameters(store.speedPref)
+            exo.playWhenReady = true
+            exo.prepare()
+            player = exo
+            playerView.player = exo
+            handler.removeCallbacks(tickRunnable)
+            handler.post(tickRunnable)
+        } catch (e: Exception) {
+            exo.release()
+            statusText?.visibility = View.VISIBLE
+            statusText?.text = "Failed to start playback: ${e.message}"
+        }
     }
 
     private fun showQualityDialog() {

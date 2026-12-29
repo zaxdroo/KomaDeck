@@ -856,8 +856,10 @@ struct App {
                 if (pr.anime_id == key) {
                     if (detail_item.kind == "jw" && detail_item.type == "SHOW" && !detail_seasons.empty()) {
                         const auto& s = detail_seasons[std::min(detail_season_idx, static_cast<int>(detail_seasons.size()) - 1)];
-                        const auto& e = s.episodes[std::min(detail_ep_idx, static_cast<int>(s.episodes.size()) - 1)];
-                        if (pr.season_num == s.number && pr.episode_num == e.number) start_sec = pr.current_time;
+                        if (!s.episodes.empty()) {
+                            const auto& e = s.episodes[std::min(detail_ep_idx, static_cast<int>(s.episodes.size()) - 1)];
+                            if (pr.season_num == s.number && pr.episode_num == e.number) start_sec = pr.current_time;
+                        }
                     } else if (detail_item.kind == "jw") {
                         start_sec = pr.current_time;
                     } else if (!detail_anime_eps.empty()) {
@@ -1202,7 +1204,12 @@ struct App {
         draw_text(sub, D2D1::RectF(r.left + 9, r.bottom - 27, r.right - 9, r.bottom - 7), f_mono, 0xB8B8C0);
     }
 
+    float bottom_bar_h() const {
+        return ((update_info.ok && update_info.update_available) || update_downloading) ? BOTTOM_BAR_H : 0.0f;
+    }
+
     void draw_rail() {
+        float bh = bottom_bar_h();
         fill_rect(D2D1::RectF(0, 0, RAIL_W, win_h), 0x0A0A0D, 1.0f);
         fill_rect(D2D1::RectF(RAIL_W - 1, 0, RAIL_W, win_h), 0x1F1F24, 1.0f);
 
@@ -1231,16 +1238,18 @@ struct App {
             y += 58.0f;
         }
 
-        // Live RAM badge at bottom of rail (above bottom update bar)
+        // Live RAM badge at bottom of rail
         char rbuf[32];
         std::snprintf(rbuf, sizeof(rbuf), "%.0f\nMB", ram_mb);
-        D2D1_RECT_F rr = D2D1::RectF(8, win_h - BOTTOM_BAR_H - 58, RAIL_W - 8, win_h - BOTTOM_BAR_H - 10);
+        D2D1_RECT_F rr = D2D1::RectF(8, win_h - bh - 58, RAIL_W - 8, win_h - bh - 10);
         fill_rect(rr, 0x151519, 1.0f, 8.0f);
         stroke_rect(rr, 0x2B2B32, 1.0f, 1.0f, 8.0f);
         draw_text(rbuf, rr, f_mono, 0x7CE89B, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP);
     }
 
     void draw_bottom_update_bar() {
+        // Only show when an actual update is available or actively downloading
+        if (!((update_info.ok && update_info.update_available) || update_downloading)) return;
         float by = win_h - BOTTOM_BAR_H;
         fill_rect(D2D1::RectF(0, by, win_w, win_h), 0x0A0A0E, 1.0f);
         fill_rect(D2D1::RectF(0, by, win_w, by + 1), 0x25252D, 1.0f);
@@ -1728,8 +1737,10 @@ struct App {
             std::string hdr = detail_item.title;
             if (detail_item.kind == "jw" && detail_item.type == "SHOW" && !detail_seasons.empty()) {
                 const auto& s = detail_seasons[std::min(detail_season_idx, static_cast<int>(detail_seasons.size()) - 1)];
-                const auto& e = s.episodes[std::min(detail_ep_idx, static_cast<int>(s.episodes.size()) - 1)];
-                hdr += "  ·  S" + std::to_string(s.number) + " E" + std::to_string(e.number) + " — " + e.title;
+                if (!s.episodes.empty()) {
+                    const auto& e = s.episodes[std::min(detail_ep_idx, static_cast<int>(s.episodes.size()) - 1)];
+                    hdr += "  ·  S" + std::to_string(s.number) + " E" + std::to_string(e.number) + " — " + e.title;
+                }
             } else if (detail_item.kind == "anime" && !detail_anime_eps.empty()) {
                 const auto& e = detail_anime_eps[std::min(detail_ep_idx, static_cast<int>(detail_anime_eps.size()) - 1)];
                 hdr += "  ·  EP " + std::to_string(e.number);
