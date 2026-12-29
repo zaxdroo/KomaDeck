@@ -31,7 +31,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -97,6 +97,15 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thr, ex ->
+            try {
+                getSharedPreferences("komadeck_crash", MODE_PRIVATE).edit()
+                    .putString("last_crash", ex.stackTraceToString().take(3500))
+                    .commit()
+            } catch (_: Exception) {}
+            prevHandler?.uncaughtException(thr, ex)
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         store = KomaStore(this)
 
@@ -113,9 +122,10 @@ class PlayerActivity : AppCompatActivity() {
         audioType = intent.getStringExtra("audioType") ?: (if (kind == "jw") "eng" else "sub")
         startMs = intent.getLongExtra("startMs", 0L)
 
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        applySystemBars(true)
+        // Build UI FIRST before touching WindowInsetsController (prevents API 35/36 NPE!)
         buildUi()
+        runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
+        window.decorView.post { runCatching { applySystemBars(true) } }
         loadAndPlay()
     }
 
@@ -152,24 +162,26 @@ class PlayerActivity : AppCompatActivity() {
             controllerAutoShow = true
             controllerShowTimeoutMs = 4000
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-            subtitleView?.setStyle(
-                CaptionStyleCompat(
-                    Color.WHITE,
-                    Color.parseColor("#99000000"),
-                    Color.TRANSPARENT,
-                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                    Color.BLACK,
-                    Typeface.DEFAULT_BOLD
+            runCatching {
+                subtitleView?.setStyle(
+                    CaptionStyleCompat(
+                        Color.WHITE,
+                        Color.parseColor("#99000000"),
+                        Color.TRANSPARENT,
+                        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                        Color.BLACK,
+                        Typeface.DEFAULT_BOLD
+                    )
                 )
-            )
-            applyCaptionSize()
+                applyCaptionSize()
+            }
         }
         root.addView(playerView)
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(24), dp(14), dp(24), dp(10))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT)
@@ -266,12 +278,16 @@ class PlayerActivity : AppCompatActivity() {
         didSeekResume = false
         retriedNoSubs = false
 
-        val dsFactory = OkHttpDataSource.Factory(KomaApi.httpClient)
+        // Pure Media3 DefaultHttpDataSource (avoids OkHttp 4 vs 5 binary mismatch crash!)
+        val dsFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(25_000)
             .setDefaultRequestProperties(
                 buildMap {
                     if (st.referer.isNotBlank()) put("Referer", st.referer)
                     if (st.origin.isNotBlank()) put("Origin", st.origin)
-                    put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 }
             )
 

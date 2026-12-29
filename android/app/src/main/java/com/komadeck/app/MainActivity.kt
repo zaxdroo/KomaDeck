@@ -60,8 +60,24 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         store = KomaStore(this)
         buildRootUi()
+        showLastCrashIfAny()
         loadCatalog()
         checkUpdatesQuietly()
+    }
+
+    private fun showLastCrashIfAny() {
+        val sp = getSharedPreferences("komadeck_crash", MODE_PRIVATE)
+        val trace = sp.getString("last_crash", null) ?: return
+        sp.edit().remove("last_crash").apply()
+        val tv = txt(trace, 10.5f, Color.parseColor("#FFD2D2")).apply {
+            setTextIsSelectable(true)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Previous Crash Report")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     override fun onResume() {
@@ -118,7 +134,8 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
             )
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val safeBottom = if (bars.bottom > 0) bars.bottom + dp(8) else dp(22)
+            v.setPadding(bars.left, bars.top, bars.right, safeBottom)
             insets
         }
 
@@ -155,44 +172,58 @@ class MainActivity : AppCompatActivity() {
         updateStrip.addView(updateBtn)
         root.addView(updateStrip)
 
-        // Bottom Navigation Bar
+        // Raised floating PC-style vector icon navigation dock
         navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0A0A0E"))
-            setPadding(dp(4), dp(6), dp(4), dp(8))
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#111116"), Color.parseColor("#2A2A35"), 16)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply {
+                leftMargin = dp(18)
+                rightMargin = dp(18)
+                topMargin = dp(6)
+                bottomMargin = dp(18)
+            }
         }
         val tabs = listOf(
-            "home" to "Home",
-            "search" to "Search",
-            "movies" to "Movies",
-            "anime" to "Anime",
-            "library" to "List"
+            "home" to R.drawable.ic_nav_home,
+            "search" to R.drawable.ic_nav_search,
+            "movies" to R.drawable.ic_nav_movies,
+            "anime" to R.drawable.ic_nav_anime,
+            "library" to R.drawable.ic_nav_list
         )
-        for ((id, lbl) in tabs) {
-            val tv = TextView(this).apply {
+        for ((id, iconRes) in tabs) {
+            val cell = FrameLayout(this).apply {
                 tag = id
-                text = lbl
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                contentDescription = id
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    leftMargin = dp(3)
+                    rightMargin = dp(3)
+                }
                 setOnClickListener { renderTab(id) }
             }
-            navBar.addView(tv)
+            val iv = ImageView(this).apply {
+                setImageResource(iconRes)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER)
+            }
+            cell.addView(iv)
+            navBar.addView(cell)
         }
         root.addView(navBar)
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
         highlightNav()
         showMessage("Loading Movies, TV & Anime...")
     }
 
     private fun highlightNav() {
         for (i in 0 until navBar.childCount) {
-            val v = navBar.getChildAt(i) as? TextView ?: continue
-            val act = (v.tag == activeTab)
-            v.setTextColor(if (act) Color.WHITE else Color.parseColor("#888894"))
-            v.background = if (act) roundedBg(Color.parseColor("#20FFFFFF"), null, 8) else null
+            val cell = navBar.getChildAt(i) as? FrameLayout ?: continue
+            val act = (cell.tag == activeTab)
+            cell.background = if (act) roundedBg(Color.parseColor("#24FFFFFF"), null, 11) else null
+            val iv = cell.getChildAt(0) as? ImageView
+            iv?.setColorFilter(if (act) Color.WHITE else Color.parseColor("#8E8E98"))
         }
     }
 
