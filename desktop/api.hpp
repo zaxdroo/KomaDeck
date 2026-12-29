@@ -5,6 +5,7 @@
 #include <cmath>
 #include <ctime>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <regex>
@@ -831,6 +832,26 @@ inline StreamInfo resolve_cinema_stream(const std::string& type, const std::stri
     info.provider = "VixSrc";
     if (tmdb_id.empty()) { info.error = "No TMDB ID available for this title."; return info; }
 
+    static std::mutex cache_mtx;
+    static std::map<std::string, std::pair<StreamInfo, int64_t>> stream_cache;
+    std::string ckey = type + ":" + tmdb_id + ":" + std::to_string(season) + ":" + std::to_string(ep);
+    {
+        std::lock_guard<std::mutex> lk(cache_mtx);
+        auto it = stream_cache.find(ckey);
+        if (it != stream_cache.end() && it->second.second > now_ms()) return it->second.first;
+    }
+
+    // Fetch subtitles in parallel with VixSrc API/embed lookup to cut startup latency!
+    std::future<HttpResponse> sub_fut;
+    if (want_sub) {
+        std::string sub_api = (type == "SHOW")
+            ? ("https://sub.vdrk.site/v2/tv/" + tmdb_id + "/" + std::to_string(season) + "/" + std::to_string(ep))
+            : ("https://sub.vdrk.site/v2/movie/" + tmdb_id);
+        sub_fut = std::async(std::launch::async, [sub_api]() {
+            return http_request("GET", sub_api, "Referer: https://vidrock.net/\r\n", "", 2 * 1024 * 1024, 3000);
+        });
+    }
+
     std::string api_url = (type == "SHOW")
         ? ("https://vixsrc.to/api/tv/" + tmdb_id + "/" + std::to_string(season) + "/" + std::to_string(ep))
         : ("https://vixsrc.to/api/movie/" + tmdb_id);
@@ -873,11 +894,8 @@ inline StreamInfo resolve_cinema_stream(const std::string& type, const std::stri
         info.filtered_m3u8 = build_selected_m3u8(info, "auto", "eng");
     }
 
-    if (want_sub) {
-        std::string sub_api = (type == "SHOW")
-            ? ("https://sub.vdrk.site/v2/tv/" + tmdb_id + "/" + std::to_string(season) + "/" + std::to_string(ep))
-            : ("https://sub.vdrk.site/v2/movie/" + tmdb_id);
-        auto rs = http_get(sub_api, "Referer: https://vidrock.net/\r\n");
+    if (want_sub && sub_fut.valid()) {
+        auto rs = sub_fut.get();
         if (rs.ok()) {
             Json sarr = Json::parse(rs.body);
             for (const auto& item : sarr.arr) {
@@ -896,6 +914,10 @@ inline StreamInfo resolve_cinema_stream(const std::string& type, const std::stri
                 info.sub_label = info.subtitles[0].label;
             }
         }
+    }
+    if (info.ok()) {
+        std::lock_guard<std::mutex> lk(cache_mtx);
+        stream_cache[ckey] = { info, now_ms() + 4 * 60 * 1000 };
     }
     return info;
 }

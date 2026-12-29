@@ -6,7 +6,10 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -87,6 +90,7 @@ data class StreamInfo(
     val hlsUrl: String = "",
     val referer: String = "",
     val origin: String = "",
+    val masterM3u8: String = "",
     val subtitles: List<SubtitleOption> = emptyList(),
     val introStart: Double = 0.0,
     val introEnd: Double = 0.0,
@@ -126,6 +130,17 @@ object KomaApi {
     @Volatile private var zanixToken: String = ""
     @Volatile private var zanixCookie: String = ""
     @Volatile private var zanixExpires: Long = 0L
+
+    private data class CachedStream(val info: StreamInfo, val expiresAt: Long)
+    private val streamCache = java.util.concurrent.ConcurrentHashMap<String, CachedStream>()
+    val seasonsCache = java.util.concurrent.ConcurrentHashMap<String, List<SeasonItem>>()
+    val animeEpsCache = java.util.concurrent.ConcurrentHashMap<String, List<EpisodeItem>>()
+
+    private fun JSONObject.str(key: String, fallback: String = ""): String {
+        if (isNull(key)) return fallback
+        val v = optString(key, fallback)
+        return if (v.isBlank() || v == "null") fallback else v
+    }
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
@@ -170,7 +185,7 @@ object KomaApi {
     }
 
     private fun jwImg(raw: String?, profile: String): String {
-        if (raw.isNullOrBlank()) return ""
+        if (raw.isNullOrBlank() || raw == "null") return ""
         val u = if (raw.startsWith("http")) raw else "https://images.justwatch.com$raw"
         return u.replace("{profile}", profile).replace("{format}", "jpg")
     }
@@ -180,28 +195,28 @@ object KomaApi {
         val sc = c.optJSONObject("scoring") ?: JSONObject()
         val ext = c.optJSONObject("externalIds") ?: JSONObject()
         val bds = c.optJSONArray("backdrops")
-        val bdUrl = if (bds != null && bds.length() > 0) bds.optJSONObject(0)?.optString("backdropUrl", "") ?: "" else ""
+        val bdUrl = if (bds != null && bds.length() > 0) bds.optJSONObject(0)?.str("backdropUrl") ?: "" else ""
         val gs = mutableListOf<String>()
         val garr = c.optJSONArray("genres")
         if (garr != null) {
             for (i in 0 until garr.length()) {
                 val g = garr.optJSONObject(i) ?: continue
-                val n = g.optString("translation").ifBlank { g.optString("shortName") }
+                val n = g.str("translation").ifBlank { g.str("shortName") }
                 if (n.isNotBlank()) gs.add(n)
             }
         }
         val imdb = sc.optDouble("imdbScore", 0.0).let { if (it > 0) it else sc.optDouble("tmdbScore", 0.0) }
         return MediaItem(
-            id = node.optString("id"),
+            id = node.str("id"),
             kind = "jw",
-            type = node.optString("objectType", "MOVIE"),
-            title = c.optString("title", "Untitled"),
-            synopsis = c.optString("shortDescription", ""),
-            poster = jwImg(c.optString("posterUrl", ""), "s332"),
+            type = node.str("objectType", "MOVIE"),
+            title = c.str("title", "Untitled"),
+            synopsis = c.str("shortDescription"),
+            poster = jwImg(c.str("posterUrl"), "s332"),
             backdrop = jwImg(bdUrl, "s1440"),
-            imdbId = ext.optString("imdbId", ""),
-            tmdbId = ext.optString("tmdbId", ""),
-            certification = c.optString("ageCertification", ""),
+            imdbId = ext.str("imdbId"),
+            tmdbId = ext.str("tmdbId"),
+            certification = c.str("ageCertification"),
             year = c.optInt("originalReleaseYear", 0),
             runtime = c.optInt("runtime", 0),
             imdbScore = if (imdb.isNaN()) 0.0 else imdb,
@@ -328,6 +343,7 @@ object KomaApi {
                     }
                 }
                 seasons.sortBy { it.number }
+                if (seasons.isNotEmpty()) seasonsCache[id] = seasons
                 m to seasons
             } catch (_: Exception) {
                 null to emptyList()
@@ -478,45 +494,72 @@ object KomaApi {
     suspend fun resolveCinemaStream(type: String, tmdbId: String, season: Int, ep: Int): StreamInfo =
         withContext(Dispatchers.IO) {
             if (tmdbId.isBlank()) return@withContext StreamInfo(error = "No TMDB ID available.")
-            val apiUrl = if (type == "SHOW") "https://vixsrc.to/api/tv/$tmdbId/$season/$ep"
-            else "https://vixsrc.to/api/movie/$tmdbId"
-            val (c1, b1) = httpGet(apiUrl, mapOf("Referer" to "https://vixsrc.to/", "Origin" to "https://vixsrc.to"))
-            if (c1 !in 200..299) return@withContext StreamInfo(error = "VixSrc lookup HTTP $c1")
-            val srcPath = try { JSONObject(b1).optString("src", "") } catch (_: Exception) { "" }
-            if (srcPath.isBlank()) return@withContext StreamInfo(error = "Title unavailable on VixSrc.")
+            val cacheKey = "jw:$type:$tmdbId:$season:$ep"
+            val now = System.currentTimeMillis()
+            streamCache[cacheKey]?.let { if (it.expiresAt > now) return@withContext it.info }
 
-            val pageUrl = if (srcPath.startsWith("http")) srcPath else "https://vixsrc.to$srcPath"
-            val (c2, html) = httpGet(pageUrl, mapOf("Referer" to "https://vixsrc.to/"))
-            if (c2 !in 200..299) return@withContext StreamInfo(error = "VixSrc embed HTTP $c2")
+            coroutineScope {
+                // Start subtitles fetch IN PARALLEL with VixSrc lookup (capped at 2.6s so it never stalls playback!)
+                val subDeferred = async {
+                    withTimeoutOrNull(2600L) {
+                        val list = mutableListOf<SubtitleOption>()
+                        val subApi = if (type == "SHOW") "https://sub.vdrk.site/v2/tv/$tmdbId/$season/$ep"
+                        else "https://sub.vdrk.site/v2/movie/$tmdbId"
+                        val (sc, sb) = httpGet(subApi, mapOf("Referer" to "https://vidrock.net/"))
+                        if (sc in 200..299 && sb.isNotBlank()) {
+                            try {
+                                val arr = JSONArray(sb)
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val f = o.str("file")
+                                    if (f.isNotBlank()) list.add(SubtitleOption(o.str("label", "Subtitles"), f))
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        list
+                    } ?: emptyList()
+                }
 
-            val tok = Regex("""token["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
-            val exp = Regex("""expires["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
-            val pl = Regex("""url\s*:\s*["'](https://vixsrc\.to/playlist/[^"']+)""").find(html)?.groupValues?.get(1) ?: ""
-            val asn = Regex("""asn["']\s*:\s*["']([^"']*)""").find(html)?.groupValues?.get(1) ?: ""
-            if (tok.isBlank() || exp.isBlank() || pl.isBlank()) {
-                return@withContext StreamInfo(error = "VixSrc token unavailable.")
-            }
-            val sep = if (pl.contains('?')) "&" else "?"
-            var hls = "${pl}${sep}token=$tok&expires=$exp&asn=$asn"
-            if (html.contains("window.canPlayFHD = true") || html.contains("canPlayFHD=true")) {
-                hls += "&h=1"
-            }
+                val apiUrl = if (type == "SHOW") "https://vixsrc.to/api/tv/$tmdbId/$season/$ep"
+                else "https://vixsrc.to/api/movie/$tmdbId"
+                val (c1, b1) = httpGet(apiUrl, mapOf("Referer" to "https://vixsrc.to/", "Origin" to "https://vixsrc.to"))
+                if (c1 !in 200..299) { subDeferred.cancel(); return@coroutineScope StreamInfo(error = "VixSrc lookup HTTP $c1") }
+                val srcPath = try { JSONObject(b1).str("src") } catch (_: Exception) { "" }
+                if (srcPath.isBlank()) { subDeferred.cancel(); return@coroutineScope StreamInfo(error = "Title unavailable on VixSrc.") }
 
-            val subs = mutableListOf<SubtitleOption>()
-            val subApi = if (type == "SHOW") "https://sub.vdrk.site/v2/tv/$tmdbId/$season/$ep"
-            else "https://sub.vdrk.site/v2/movie/$tmdbId"
-            val (sc, sb) = httpGet(subApi, mapOf("Referer" to "https://vidrock.net/"))
-            if (sc in 200..299 && sb.isNotBlank()) {
-                try {
-                    val arr = JSONArray(sb)
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val f = o.optString("file", "")
-                        if (f.isNotBlank()) subs.add(SubtitleOption(o.optString("label", "Subtitles"), f))
-                    }
-                } catch (_: Exception) {}
+                val pageUrl = if (srcPath.startsWith("http")) srcPath else "https://vixsrc.to$srcPath"
+                val (c2, html) = httpGet(pageUrl, mapOf("Referer" to "https://vixsrc.to/"))
+                if (c2 !in 200..299) { subDeferred.cancel(); return@coroutineScope StreamInfo(error = "VixSrc embed HTTP $c2") }
+
+                val tok = Regex("""token["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+                val exp = Regex("""expires["']\s*:\s*["']([^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+                val pl = Regex("""url\s*:\s*["'](https://vixsrc\.to/playlist/[^"']+)""").find(html)?.groupValues?.get(1) ?: ""
+                val asn = Regex("""asn["']\s*:\s*["']([^"']*)""").find(html)?.groupValues?.get(1) ?: ""
+                if (tok.isBlank() || exp.isBlank() || pl.isBlank()) {
+                    subDeferred.cancel()
+                    return@coroutineScope StreamInfo(error = "VixSrc token unavailable.")
+                }
+                val sep = if (pl.contains('?')) "&" else "?"
+                var hls = "${pl}${sep}token=$tok&expires=$exp&asn=$asn"
+                if (html.contains("window.canPlayFHD = true") || html.contains("canPlayFHD=true")) {
+                    hls += "&h=1"
+                }
+
+                // Fetch master M3U8 now so LocalHlsProxy can strip 10+ subtitle renditions and prefetch 4x parallel!
+                val (mc, mBody) = httpGet(hls, mapOf("Referer" to pageUrl, "Origin" to "https://vixsrc.to"))
+                val master = if (mc in 200..299 && mBody.startsWith("#EXTM3U")) mBody else ""
+                val subs = subDeferred.await()
+
+                val result = StreamInfo(
+                    hlsUrl = hls,
+                    referer = pageUrl,
+                    origin = "https://vixsrc.to",
+                    masterM3u8 = master,
+                    subtitles = subs
+                )
+                streamCache[cacheKey] = CachedStream(result, System.currentTimeMillis() + 4 * 60 * 1000L)
+                result
             }
-            StreamInfo(hlsUrl = hls, referer = pageUrl, origin = "https://vixsrc.to", subtitles = subs)
         }
 
     private fun ensureZanixSession(force: Boolean = false): Boolean {
@@ -630,26 +673,29 @@ object KomaApi {
         if (code !in 200..299 || body.isBlank()) return@withContext RichMeta()
         return@withContext try {
             val m = JSONObject(body).optJSONObject("data")?.optJSONObject("Media") ?: return@withContext RichMeta()
-            val desc = stripHtml(m.optString("description", "").replace("<br>", "\n").replace("<br/>", "\n"))
-            val cover = m.optJSONObject("coverImage")?.let { it.optString("extraLarge").ifBlank { it.optString("large") } } ?: ""
-            val banner = m.optString("bannerImage", "")
+            val desc = stripHtml(m.str("description").replace("<br>", "\n").replace("<br/>", "\n"))
+            val cover = m.optJSONObject("coverImage")?.let { it.str("extraLarge").ifBlank { it.str("large") } } ?: ""
+            val banner = m.str("bannerImage")
             val score = m.optInt("meanScore", 0) / 10.0
             val year = m.optInt("seasonYear", 0)
             val eps = m.optInt("episodes", 0)
-            val status = m.optString("status", "").lowercase().replaceFirstChar { it.uppercase() }
-            val studio = m.optJSONObject("studios")?.optJSONArray("nodes")?.optJSONObject(0)?.optString("name", "") ?: ""
+            val status = m.str("status").lowercase().replaceFirstChar { it.uppercase() }
+            val studio = m.optJSONObject("studios")?.optJSONArray("nodes")?.optJSONObject(0)?.str("name") ?: ""
             val genres = mutableListOf<String>()
             val ga = m.optJSONArray("genres")
-            if (ga != null) for (i in 0 until ga.length()) genres.add(ga.optString(i))
+            if (ga != null) for (i in 0 until ga.length()) {
+                val gn = ga.optString(i, "")
+                if (gn.isNotBlank() && gn != "null") genres.add(gn)
+            }
             val chars = mutableListOf<CastMember>()
             val ca = m.optJSONObject("characters")?.optJSONArray("edges")
             if (ca != null) {
                 for (i in 0 until ca.length()) {
                     val ed = ca.optJSONObject(i) ?: continue
                     val node = ed.optJSONObject("node") ?: continue
-                    val nm = node.optJSONObject("name")?.optString("full", "") ?: ""
-                    val im = node.optJSONObject("image")?.let { it.optString("large").ifBlank { it.optString("medium") } } ?: ""
-                    if (nm.isNotBlank()) chars.add(CastMember(nm, ed.optString("role", ""), "CHARACTER", im))
+                    val nm = node.optJSONObject("name")?.str("full") ?: ""
+                    val im = node.optJSONObject("image")?.let { it.str("large").ifBlank { it.str("medium") } } ?: ""
+                    if (nm.isNotBlank()) chars.add(CastMember(nm, ed.str("role"), "CHARACTER", im))
                 }
             }
             RichMeta(
@@ -706,6 +752,7 @@ object KomaApi {
                 out.add(EpisodeItem(id, 1, n, 24, t))
             }
         } catch (_: Exception) {}
+        if (out.isNotEmpty()) animeEpsCache[slug] = out
         out
     }
 

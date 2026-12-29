@@ -106,6 +106,7 @@ enum class HitKind {
     DetailPlay, DetailFav, DetailBack, DetailSeason, DetailEp, DetailSubToggle, DetailAudioToggle,
     PlayerBack, PlayerPause, PlayerBack10, PlayerFwd10, PlayerMute, PlayerCC, PlayerFull, PlayerStop, PlayerPrev, PlayerNext,
     PlayerScrub, PlayerVol, PlayerQualityBtn, PlayerAudioBtn, PlayerSubBtn, PlayerSpeedBtn, PlayerSkipIntro, PlayerPopupItem,
+    PlayerSeasonBtn, PlayerEpisodeBtn,
     UpdateBtn, UpdateCheck, UpdateInstall, UpdateOpenWeb, UpdateClose,
     CastCard, CloseModal, RefreshBtn
 };
@@ -947,6 +948,13 @@ struct App {
                         }
                     }
                     if (auto_play) start_playback(-1.0);
+                    else if (detail_item.kind == "jw" && !detail_item.tmdb_id.empty()) {
+                        // Pre-warm first episode / movie stream in background so Play Now is instant!
+                        std::string ty = detail_item.type, tid = detail_item.tmdb_id;
+                        int s0 = detail_seasons.empty() ? 1 : detail_seasons[0].number;
+                        int e0 = (detail_seasons.empty() || detail_seasons[0].episodes.empty()) ? 1 : detail_seasons[0].episodes[0].number;
+                        std::thread([ty, tid, s0, e0]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true); }).detach();
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 });
             } else {
@@ -961,6 +969,13 @@ struct App {
                         }
                     }
                     if (auto_play) start_playback(-1.0);
+                    else if (detail_item.kind == "jw" && !detail_item.tmdb_id.empty()) {
+                        // Pre-warm first episode / movie stream in background so Play Now is instant!
+                        std::string ty = detail_item.type, tid = detail_item.tmdb_id;
+                        int s0 = detail_seasons.empty() ? 1 : detail_seasons[0].number;
+                        int e0 = (detail_seasons.empty() || detail_seasons[0].episodes.empty()) ? 1 : detail_seasons[0].episodes[0].number;
+                        std::thread([ty, tid, s0, e0]() { kd::resolve_cinema_stream(ty, tid, s0, e0, true); }).detach();
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 });
             }
@@ -1745,14 +1760,31 @@ struct App {
                 const auto& e = detail_anime_eps[std::min(detail_ep_idx, static_cast<int>(detail_anime_eps.size()) - 1)];
                 hdr += "  ·  EP " + std::to_string(e.number);
             }
-            draw_text(hdr, D2D1::RectF(x0 + 122, 12, win_w - 220, 44), f_body_b, 0xFFFFFF);
-            // Live prefetch speed / cache indicator
+            draw_text(hdr, D2D1::RectF(x0 + 122, 12, win_w - 390, 44), f_body_b, 0xFFFFFF);
+            // Top-right Season & Episode pickers + live buffer speed
+            float tr = win_w - 20.0f;
+            if ((detail_item.kind == "jw" && detail_item.type == "SHOW" && !detail_seasons.empty()) ||
+                (detail_item.kind == "anime" && !detail_anime_eps.empty())) {
+                int ep_n = 1;
+                if (detail_item.kind == "jw" && !detail_seasons.empty()) {
+                    const auto& s = detail_seasons[std::min(detail_season_idx, static_cast<int>(detail_seasons.size()) - 1)];
+                    if (!s.episodes.empty()) ep_n = s.episodes[std::min(detail_ep_idx, static_cast<int>(s.episodes.size()) - 1)].number;
+                } else if (!detail_anime_eps.empty()) {
+                    ep_n = detail_anime_eps[std::min(detail_ep_idx, static_cast<int>(detail_anime_eps.size()) - 1)].number;
+                }
+                std::string elbl = (detail_item.kind == "anime" ? "EP " : "E") + std::to_string(ep_n) + " ▾";
+                draw_button(D2D1::RectF(tr - 74, 12, tr, 44), elbl, player_popup == "episode", HitKind::PlayerEpisodeBtn); tr -= 80;
+                if (detail_item.kind == "jw" && detail_seasons.size() > 1) {
+                    int sn = detail_seasons[std::min(detail_season_idx, static_cast<int>(detail_seasons.size()) - 1)].number;
+                    draw_button(D2D1::RectF(tr - 68, 12, tr, 44), "S" + std::to_string(sn) + " ▾", player_popup == "season", HitKind::PlayerSeasonBtn); tr -= 74;
+                }
+            }
             if (playing) {
                 char netb[96];
                 double mbps = hls_proxy.current_kbps() / 1000.0;
                 if (mbps > 0.1) std::snprintf(netb, sizeof(netb), "● %.1f Mbps · %d buf", mbps, hls_proxy.cached_segments());
                 else std::snprintf(netb, sizeof(netb), "● Prefetching (%d buf)", hls_proxy.cached_segments());
-                draw_text(netb, D2D1::RectF(win_w - 216, 12, win_w - 24, 44), f_mono, 0x7CE89B, 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                draw_text(netb, D2D1::RectF(tr - 190, 12, tr - 8, 44), f_mono, 0x7CE89B, 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
             video_rect = D2D1::RectF(x0 + 16, top_h, win_w - 16, win_h - PLAYER_BAR_H - drawer_h - 6);
         } else {
@@ -1830,6 +1862,23 @@ struct App {
                 for (double sp : spds) {
                     char lb[16]; std::snprintf(lb, sizeof(lb), "%.2gx", sp);
                     draw_opt(lb, std::abs(prefs.speed - sp) < 0.02, "sp:" + std::to_string(sp), 70);
+                }
+            } else if (player_popup == "season" && !detail_seasons.empty()) {
+                draw_text("SEASON:", D2D1::RectF(px, dy, px + 62, by), f_mono, 0x9C9CA8); px += 66;
+                for (size_t i = 0; i < detail_seasons.size() && px + 90 < win_w - 16; ++i) {
+                    draw_opt("Season " + std::to_string(detail_seasons[i].number), static_cast<int>(i) == detail_season_idx, "se:" + std::to_string(i), 86);
+                }
+            } else if (player_popup == "episode") {
+                draw_text("EPISODE:", D2D1::RectF(px, dy, px + 68, by), f_mono, 0x9C9CA8); px += 72;
+                if (detail_item.kind == "jw" && !detail_seasons.empty()) {
+                    const auto& eps = detail_seasons[std::min(detail_season_idx, static_cast<int>(detail_seasons.size()) - 1)].episodes;
+                    for (size_t i = 0; i < eps.size() && px + 56 < win_w - 16; ++i) {
+                        draw_opt("E" + std::to_string(eps[i].number), static_cast<int>(i) == detail_ep_idx, "ep:" + std::to_string(i), 50);
+                    }
+                } else {
+                    for (size_t i = 0; i < detail_anime_eps.size() && px + 56 < win_w - 16; ++i) {
+                        draw_opt(std::to_string(detail_anime_eps[i].number), static_cast<int>(i) == detail_ep_idx, "ep:" + std::to_string(i), 50);
+                    }
                 }
             }
         }
@@ -2112,6 +2161,14 @@ struct App {
                     player_popup = (player_popup == "speed") ? "" : "speed";
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return;
+                case HitKind::PlayerSeasonBtn:
+                    player_popup = (player_popup == "season") ? "" : "season";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return;
+                case HitKind::PlayerEpisodeBtn:
+                    player_popup = (player_popup == "episode") ? "" : "episode";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return;
                 case HitKind::PlayerPopupItem: {
                     if (h.str.rfind("q:", 0) == 0) {
                         prefs.quality = h.str.substr(2);
@@ -2149,6 +2206,19 @@ struct App {
                         kd::save_player_prefs(prefs);
                         player_popup.clear();
                         if (playing) launch_ffplay(active_stream, play_pos_sec);
+                    } else if (h.str.rfind("se:", 0) == 0) {
+                        int ni = std::atoi(h.str.substr(3).c_str());
+                        if (ni >= 0 && ni < static_cast<int>(detail_seasons.size())) {
+                            detail_season_idx = ni;
+                            detail_ep_idx = 0;
+                            player_popup.clear();
+                            start_playback(0.0);
+                        }
+                    } else if (h.str.rfind("ep:", 0) == 0) {
+                        int ni = std::atoi(h.str.substr(3).c_str());
+                        detail_ep_idx = ni;
+                        player_popup.clear();
+                        start_playback(0.0);
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return;

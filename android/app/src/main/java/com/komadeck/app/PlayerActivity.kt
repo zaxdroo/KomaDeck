@@ -52,19 +52,19 @@ class PlayerActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var store: KomaStore
     private lateinit var playerView: PlayerView
-    private lateinit var controlsOverlay: LinearLayout
+    private lateinit var controlsLayer: FrameLayout
+    private lateinit var topOverlay: LinearLayout
+    private lateinit var bottomOverlay: LinearLayout
+    private lateinit var titleText: TextView
     private lateinit var seekBar: SeekBar
-    private lateinit var timeText: TextView
+    private lateinit var posText: TextView
+    private lateinit var durText: TextView
     private lateinit var playPauseBtn: TextView
-    private var player: ExoPlayer? = null
-    private var currentStream: StreamInfo = StreamInfo()
-    private var isFullscreen = true
-    private var controlsVisible = false
-    private var userSeeking = false
-    private var audioType = "sub"
-    private var audioPickedOnce = false
-    private var didSeekResume = false
-    private var retriedNoSubs = false
+
+    private var seasonBtn: TextView? = null
+    private var episodeBtn: TextView? = null
+    private var prevEpBtn: TextView? = null
+    private var nextEpBtn: TextView? = null
     private var statusText: TextView? = null
     private var skipIntroBtn: TextView? = null
     private var qualityBtn: TextView? = null
@@ -72,6 +72,20 @@ class PlayerActivity : AppCompatActivity() {
     private var ccBtn: TextView? = null
     private var speedBtn: TextView? = null
     private var fullBtn: TextView? = null
+
+    private var player: ExoPlayer? = null
+    private val hlsProxy = LocalHlsProxy()
+    private var currentStream: StreamInfo = StreamInfo()
+    private var seasons: List<SeasonItem> = emptyList()
+    private var animeEpisodes: List<EpisodeItem> = emptyList()
+
+    private var isFullscreen = true
+    private var controlsVisible = false
+    private var userSeeking = false
+    private var audioType = "sub"
+    private var audioPickedOnce = false
+    private var didSeekResume = false
+    private var retriedNoSubs = false
     private val handler = Handler(Looper.getMainLooper())
 
     private var kind = "jw"
@@ -101,7 +115,8 @@ class PlayerActivity : AppCompatActivity() {
                     seekBar.max = (dur / 1000L).toInt().coerceAtLeast(1)
                     seekBar.progress = (pos / 1000L).toInt().coerceIn(0, seekBar.max)
                 }
-                timeText.text = if (dur > 0) "${fmtMs(pos)} / ${fmtMs(dur)}" else fmtMs(pos)
+                posText.text = fmtMs(pos)
+                durText.text = if (dur > 0) fmtMs(dur) else "--:--"
                 playPauseBtn.text = if (p.isPlaying) "❚❚" else "▶"
                 if (currentStream.introEnd > currentStream.introStart &&
                     sec >= currentStream.introStart && sec <= currentStream.introEnd
@@ -143,9 +158,15 @@ class PlayerActivity : AppCompatActivity() {
         audioType = intent.getStringExtra("audioType") ?: (if (kind == "jw") "eng" else "sub")
         startMs = intent.getLongExtra("startMs", 0L)
 
+        // Hydrate cached seasons/episodes immediately so top-right pickers show instantly
+        if (kind == "jw" && type == "SHOW") seasons = KomaApi.seasonsCache[itemId] ?: emptyList()
+        if (kind == "anime") animeEpisodes = KomaApi.animeEpsCache[itemId] ?: emptyList()
+
         buildUi()
+        updateEpisodePickers()
         runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
         window.decorView.post { runCatching { applySystemBars(true) } }
+        ensureCatalogForPickers()
         loadAndPlay()
     }
 
@@ -166,16 +187,38 @@ class PlayerActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             background = GradientDrawable().apply {
-                cornerRadius = dp(7).toFloat()
-                setColor(if (primary) Color.WHITE else Color.parseColor("#D9181822"))
-                if (!primary) setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+                cornerRadius = dp(8).toFloat()
+                setColor(if (primary) Color.WHITE else Color.parseColor("#B814141C"))
+                if (!primary) setStroke(dp(1), Color.parseColor("#38FFFFFF"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(8) }
+            ).apply { leftMargin = dp(6) }
+            setOnClickListener {
+                scheduleAutoHide()
+                onClick()
+            }
+        }
+    }
+
+    private fun circleBtn(text: String, sizeDp: Int, primary: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(if (primary) Color.parseColor("#050506") else Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (primary) 20f else 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (primary) Color.WHITE else Color.parseColor("#990D0D14"))
+                if (!primary) setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+                leftMargin = dp(16); rightMargin = dp(16)
+            }
             setOnClickListener {
                 scheduleAutoHide()
                 onClick()
@@ -185,14 +228,22 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun setControlsVisible(show: Boolean) {
         controlsVisible = show
-        controlsOverlay.visibility = if (show) View.VISIBLE else View.GONE
+        controlsLayer.visibility = if (show) View.VISIBLE else View.GONE
         if (show) scheduleAutoHide()
         else handler.removeCallbacks(autoHideRunnable)
     }
 
     private fun scheduleAutoHide() {
         handler.removeCallbacks(autoHideRunnable)
-        handler.postDelayed(autoHideRunnable, 3600L)
+        handler.postDelayed(autoHideRunnable, 3800L)
+    }
+
+    private fun currentTitleString(): String {
+        return when {
+            kind == "jw" && type == "SHOW" -> "$title · S$seasonNum E$epNum" + if (epTitle.isNotBlank()) " — $epTitle" else ""
+            kind == "anime" -> "$title · EP $epNum" + if (epTitle.isNotBlank() && epTitle != "Episode $epNum") " — $epTitle" else ""
+            else -> title
+        }
     }
 
     private fun buildUi() {
@@ -200,7 +251,6 @@ class PlayerActivity : AppCompatActivity() {
 
         playerView = PlayerView(this).apply {
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            // Use ONLY our sleek unified bottom overlay — no permanent top bar!
             useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             runCatching {
@@ -221,7 +271,7 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(playerView)
 
         statusText = TextView(this).apply {
-            text = "Resolving stream..."
+            text = "Loading stream..."
             setTextColor(Color.parseColor("#E0E0E8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             gravity = Gravity.CENTER
@@ -229,93 +279,61 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
-        // Single tap-to-toggle BOTTOM control overlay (hidden automatically during playback!)
-        controlsOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Tap-to-toggle full player overlay (completely hidden while watching!)
+        controlsLayer = FrameLayout(this).apply {
             visibility = View.GONE
-            setPadding(dp(20), dp(26), dp(20), dp(14))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(Color.parseColor("#EE000000"), Color.parseColor("#B8000000"), Color.TRANSPARENT)
-            )
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-            setOnClickListener { scheduleAutoHide() }
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(controlsOverlay) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
-            v.setPadding(dp(20) + bars.left, dp(24), dp(20) + bars.right, dp(12) + bars.bottom)
-            insets
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setOnClickListener { setControlsVisible(false) }
         }
 
-        // Row 1: Title + Episode · Skip Intro · Time
-        val row1 = LinearLayout(this).apply {
+        // TOP BAR: Back on top-left + Title, Season & Episode selectors on top-right
+        topOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), dp(4))
+            setPadding(dp(20), dp(14), dp(20), dp(22))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#E0000000"), Color.parseColor("#80000000"), Color.TRANSPARENT)
+            )
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+            setOnClickListener { scheduleAutoHide() }
         }
-        val hdr = TextView(this).apply {
-            text = if (kind == "jw" && type == "SHOW") "$title · S$seasonNum E$epNum"
-            else if (kind == "anime") "$title · EP $epNum" else title
+        val backBtn = pill("← Back") { finish() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).apply { leftMargin = 0; rightMargin = dp(10) }
+        }
+        titleText = TextView(this).apply {
+            text = currentTitleString()
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
         }
-        skipIntroBtn = pill("Skip Intro", primary = true) {
-            if (currentStream.introEnd > 0) player?.seekTo((currentStream.introEnd * 1000).toLong())
-        }.apply { visibility = View.GONE }
-        timeText = TextView(this).apply {
-            text = "0:00"
-            setTextColor(Color.parseColor("#DCDCE6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.MONOSPACE
-        }
-        row1.addView(hdr)
-        row1.addView(skipIntroBtn)
-        row1.addView(timeText)
-        controlsOverlay.addView(row1)
+        topOverlay.addView(backBtn)
+        topOverlay.addView(titleText)
 
-        // Row 2: Full-width SeekBar
-        seekBar = SeekBar(this).apply {
-            progressTintList = ColorStateList.valueOf(Color.WHITE)
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
-            }
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        val dur = player?.duration?.takeIf { it > 0 } ?: 0L
-                        timeText.text = "${fmtMs(progress * 1000L)} / ${fmtMs(dur)}"
-                    }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {
-                    userSeeking = true
-                    handler.removeCallbacks(autoHideRunnable)
-                }
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    userSeeking = false
-                    player?.seekTo((sb?.progress ?: 0) * 1000L)
-                    scheduleAutoHide()
-                }
-            })
-        }
-        controlsOverlay.addView(seekBar)
+        // Top-right Season / Episode selectors + Prev/Next
+        prevEpBtn = pill("‹") { switchEpisodeRelative(-1) }.apply { visibility = View.GONE }
+        seasonBtn = pill("S$seasonNum ▾") { showSeasonPicker() }.apply { visibility = View.GONE }
+        episodeBtn = pill(if (kind == "anime") "EP $epNum ▾" else "E$epNum ▾") { showEpisodePicker() }.apply { visibility = View.GONE }
+        nextEpBtn = pill("›") { switchEpisodeRelative(+1) }.apply { visibility = View.GONE }
+        topOverlay.addView(prevEpBtn)
+        topOverlay.addView(seasonBtn)
+        topOverlay.addView(episodeBtn)
+        topOverlay.addView(nextEpBtn)
+        controlsLayer.addView(topOverlay)
 
-        // Row 3: Back, −10s, Play/Pause, +10s, Quality, Audio, CC, Speed, Full
-        val row3Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val row3 = LinearLayout(this).apply {
+        // CENTER: Clean iconic −10s · Play/Pause · +10s
+        val centerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         }
-        row3.addView(pill("← Back") { finish() })
-        row3.addView(pill("−10s") {
+        centerRow.addView(circleBtn("↺ 10", 52, false) {
             player?.let { it.seekTo((it.currentPosition - 10_000L).coerceAtLeast(0L)) }
         })
-        playPauseBtn = pill("❚❚", primary = true) {
+        playPauseBtn = circleBtn("❚❚", 64, true) {
             player?.let {
                 if (it.isPlaying) {
                     it.pause()
@@ -328,25 +346,225 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
         }
-        row3.addView(playPauseBtn)
-        row3.addView(pill("+10s") {
+        centerRow.addView(playPauseBtn)
+        centerRow.addView(circleBtn("10 ↻", 52, false) {
             player?.let { it.seekTo(it.currentPosition + 10_000L) }
         })
-        qualityBtn = pill(if (store.qualityPref == "auto") "Auto ▾" else "${store.qualityPref} ▾") { showQualityDialog() }
-        audioBtn = pill(if (kind == "anime") (if (audioType == "dub") "DUB ▾" else "SUB ▾") else "Audio ▾") { showAudioDialog() }
-        ccBtn = pill(if (store.subsEnabled) "CC:On ▾" else "CC:Off ▾") { showSubtitleDialog() }
-        speedBtn = pill("${store.speedPref}x ▾") { showSpeedDialog() }
-        fullBtn = pill(if (isFullscreen) "Exit Full" else "Full") { toggleFullscreen() }
-        row3.addView(qualityBtn)
-        row3.addView(audioBtn)
-        row3.addView(ccBtn)
-        row3.addView(speedBtn)
-        row3.addView(fullBtn)
-        row3Scroll.addView(row3)
-        controlsOverlay.addView(row3Scroll)
+        controlsLayer.addView(centerRow)
 
-        root.addView(controlsOverlay)
+        // BOTTOM BAR: Clean Scrubber + compact settings row
+        bottomOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(22), dp(20), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.parseColor("#E6000000"), Color.parseColor("#99000000"), Color.TRANSPARENT)
+            )
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            setOnClickListener { scheduleAutoHide() }
+        }
+
+        // Row 1: Pos · SeekBar · Dur
+        val scrubRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        posText = TextView(this).apply {
+            text = "0:00"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+        }
+        durText = TextView(this).apply {
+            text = "--:--"
+            setTextColor(Color.parseColor("#B8B8C6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+        }
+        seekBar = SeekBar(this).apply {
+            progressTintList = ColorStateList.valueOf(Color.WHITE)
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(8); rightMargin = dp(8)
+            }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) posText.text = fmtMs(progress * 1000L)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    userSeeking = true
+                    handler.removeCallbacks(autoHideRunnable)
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    userSeeking = false
+                    player?.seekTo((sb?.progress ?: 0) * 1000L)
+                    scheduleAutoHide()
+                }
+            })
+        }
+        scrubRow.addView(posText)
+        scrubRow.addView(seekBar)
+        scrubRow.addView(durText)
+        bottomOverlay.addView(scrubRow)
+
+        // Row 2: Skip Intro (left when active) + uncluttered settings pills (right)
+        val settingsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        skipIntroBtn = pill("Skip Intro", primary = true) {
+            if (currentStream.introEnd > 0) player?.seekTo((currentStream.introEnd * 1000).toLong())
+        }.apply {
+            visibility = View.GONE
+            (layoutParams as LinearLayout.LayoutParams).leftMargin = 0
+        }
+        settingsRow.addView(skipIntroBtn)
+        settingsRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+
+        val toolsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        qualityBtn = pill(if (store.qualityPref == "auto") "Auto ▾" else "${store.qualityPref} ▾") { showQualityDialog() }
+        audioBtn = pill(if (kind == "anime") (if (audioType == "dub") "DUB ▾" else "SUB ▾") else "ENG ▾") { showAudioDialog() }
+        ccBtn = pill(if (store.subsEnabled) "CC ▾" else "CC Off ▾") { showSubtitleDialog() }
+        speedBtn = pill("${store.speedPref}x ▾") { showSpeedDialog() }
+        fullBtn = pill("⛶") { toggleFullscreen() }
+        tools.addView(qualityBtn)
+        tools.addView(audioBtn)
+        tools.addView(ccBtn)
+        tools.addView(speedBtn)
+        tools.addView(fullBtn)
+        toolsScroll.addView(tools)
+        settingsRow.addView(toolsScroll)
+        bottomOverlay.addView(settingsRow)
+
+        controlsLayer.addView(bottomOverlay)
+        ViewCompat.setOnApplyWindowInsetsListener(controlsLayer) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
+            topOverlay.setPadding(dp(20) + bars.left, dp(14) + bars.top, dp(20) + bars.right, dp(22))
+            bottomOverlay.setPadding(dp(20) + bars.left, dp(22), dp(20) + bars.right, dp(14) + bars.bottom)
+            insets
+        }
+
+        root.addView(controlsLayer)
         setContentView(root)
+    }
+
+    private fun ensureCatalogForPickers() {
+        if (kind == "jw" && type == "SHOW" && seasons.isEmpty() && itemId.isNotBlank()) {
+            scope.launch {
+                val (_, seas) = KomaApi.fetchJwDetailsAndSeasons(itemId)
+                if (seas.isNotEmpty()) {
+                    seasons = seas
+                    updateEpisodePickers()
+                }
+            }
+        } else if (kind == "anime" && animeEpisodes.isEmpty() && itemId.isNotBlank()) {
+            scope.launch {
+                val eps = KomaApi.fetchAnimeEpisodes(itemId)
+                if (eps.isNotEmpty()) {
+                    animeEpisodes = eps
+                    updateEpisodePickers()
+                }
+            }
+        }
+    }
+
+    private fun updateEpisodePickers() {
+        titleText.text = currentTitleString()
+        if (kind == "jw" && type == "SHOW" && seasons.isNotEmpty()) {
+            seasonBtn?.text = "S$seasonNum ▾"
+            seasonBtn?.visibility = if (seasons.size > 1) View.VISIBLE else View.GONE
+            episodeBtn?.text = "E$epNum ▾"
+            episodeBtn?.visibility = View.VISIBLE
+            prevEpBtn?.visibility = View.VISIBLE
+            nextEpBtn?.visibility = View.VISIBLE
+        } else if (kind == "anime" && animeEpisodes.isNotEmpty()) {
+            seasonBtn?.visibility = View.GONE
+            episodeBtn?.text = "EP $epNum ▾"
+            episodeBtn?.visibility = View.VISIBLE
+            prevEpBtn?.visibility = View.VISIBLE
+            nextEpBtn?.visibility = View.VISIBLE
+        } else {
+            seasonBtn?.visibility = View.GONE
+            episodeBtn?.visibility = View.GONE
+            prevEpBtn?.visibility = View.GONE
+            nextEpBtn?.visibility = View.GONE
+        }
+    }
+
+    private fun showSeasonPicker() {
+        if (seasons.isEmpty()) return
+        val labels = seasons.map { s ->
+            val mark = if (s.number == seasonNum) "▶ " else ""
+            "${mark}Season ${s.number}  (${s.episodes.size} eps)"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Select Season")
+            .setItems(labels) { _, which ->
+                val s = seasons[which]
+                if (s.number != seasonNum && s.episodes.isNotEmpty()) {
+                    val first = s.episodes.first()
+                    switchToEpisode(s.number, first.number, first.title, first.id)
+                }
+            }.show()
+    }
+
+    private fun showEpisodePicker() {
+        val list = if (kind == "jw" && type == "SHOW") {
+            seasons.find { it.number == seasonNum }?.episodes ?: seasons.firstOrNull()?.episodes ?: emptyList()
+        } else animeEpisodes
+        if (list.isEmpty()) return
+        val labels = list.map { e ->
+            val mark = if (e.number == epNum) "▶ " else ""
+            "${mark}E${e.number} · ${e.title}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(if (kind == "jw") "Season $seasonNum Episodes" else "Select Episode")
+            .setItems(labels) { _, which ->
+                val e = list[which]
+                if (e.number != epNum || e.id != epId) {
+                    switchToEpisode(if (kind == "jw") seasonNum else 1, e.number, e.title, e.id)
+                }
+            }.show()
+    }
+
+    private fun switchEpisodeRelative(delta: Int) {
+        if (kind == "jw" && type == "SHOW") {
+            val sIdx = seasons.indexOfFirst { it.number == seasonNum }.takeIf { it >= 0 } ?: return
+            val eps = seasons[sIdx].episodes
+            val eIdx = eps.indexOfFirst { it.number == epNum }.takeIf { it >= 0 } ?: 0
+            val nextIdx = eIdx + delta
+            if (nextIdx in eps.indices) {
+                val e = eps[nextIdx]
+                switchToEpisode(seasonNum, e.number, e.title, e.id)
+            } else if (delta > 0 && sIdx + 1 < seasons.size && seasons[sIdx + 1].episodes.isNotEmpty()) {
+                val ns = seasons[sIdx + 1]; val e = ns.episodes.first()
+                switchToEpisode(ns.number, e.number, e.title, e.id)
+            } else if (delta < 0 && sIdx - 1 >= 0 && seasons[sIdx - 1].episodes.isNotEmpty()) {
+                val ps = seasons[sIdx - 1]; val e = ps.episodes.last()
+                switchToEpisode(ps.number, e.number, e.title, e.id)
+            }
+        } else if (kind == "anime" && animeEpisodes.isNotEmpty()) {
+            val idx = animeEpisodes.indexOfFirst { it.number == epNum }.takeIf { it >= 0 } ?: 0
+            val nextIdx = idx + delta
+            if (nextIdx in animeEpisodes.indices) {
+                val e = animeEpisodes[nextIdx]
+                switchToEpisode(1, e.number, e.title, e.id)
+            }
+        }
+    }
+
+    private fun switchToEpisode(newSeason: Int, newEp: Int, newTitle: String, newEpId: String) {
+        saveCurrentProgress()
+        seasonNum = newSeason
+        epNum = newEp
+        epTitle = newTitle
+        epId = newEpId
+        startMs = 0L
+        updateEpisodePickers()
+        loadAndPlay()
     }
 
     private fun applyCaptionSize() {
@@ -370,19 +588,17 @@ class PlayerActivity : AppCompatActivity() {
             requestedOrientation = if (isFullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             applySystemBars(isFullscreen)
         }
-        fullBtn?.text = if (isFullscreen) "Exit Full" else "Full"
     }
 
     private fun loadAndPlay() {
         statusText?.visibility = View.VISIBLE
-        statusText?.text = "Resolving stream & subtitles..."
+        statusText?.text = "Loading stream..."
         scope.launch {
             var st = if (kind == "jw") KomaApi.resolveCinemaStream(type, tmdbId, seasonNum, epNum)
             else KomaApi.resolveAnimeStream(epId, audioType)
 
-            // Automatic fallback: if VixSrc returns 404/error (e.g. One Piece / anime on JustWatch), try zanix.tr!
             if (!st.ok && kind == "jw" && title.isNotBlank()) {
-                statusText?.text = "Trying anime backup server..."
+                statusText?.text = "Checking backup anime server..."
                 val fb = KomaApi.resolveAnimeStreamByTitle(title, epNum, "sub")
                 if (fb.ok) {
                     st = fb
@@ -406,9 +622,15 @@ class PlayerActivity : AppCompatActivity() {
     private fun mountExoPlayer(st: StreamInfo) {
         if (isFinishing || isDestroyed) return
         player?.release()
+        hlsProxy.stop()
         audioPickedOnce = false
         didSeekResume = false
         retriedNoSubs = false
+
+        // Use our 4-thread parallel prefetching loopback proxy for fast VixSrc movie/TV streaming!
+        val playUrl = if (st.masterM3u8.isNotBlank()) {
+            hlsProxy.start(st.masterM3u8, st.hlsUrl, st.referer, st.origin) ?: st.hlsUrl
+        } else st.hlsUrl
 
         val dsFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -422,8 +644,9 @@ class PlayerActivity : AppCompatActivity() {
                 }
             )
 
+        // Fast 600ms startup + deep 60s ahead buffer for smooth movie playback
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 90_000, 1_500, 3_000)
+            .setBufferDurationsMs(15_000, 60_000, 600, 1_500)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -466,7 +689,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         val item = MediaItem.Builder()
-            .setUri(st.hlsUrl)
+            .setUri(playUrl)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
             .setSubtitleConfigurations(subConfigs)
             .build()
@@ -479,16 +702,15 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_READY) {
                     statusText?.visibility = View.GONE
-                    // Auto-hide controls smoothly once video starts playing!
                     scheduleAutoHide()
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (!retriedNoSubs && st.subtitles.isNotEmpty()) {
+                if (!retriedNoSubs) {
                     retriedNoSubs = true
                     statusText?.visibility = View.VISIBLE
-                    statusText?.text = "Retrying without external subtitles..."
+                    statusText?.text = "Retrying stream..."
                     val fallback = MediaItem.Builder().setUri(st.hlsUrl).setMimeType(MimeTypes.APPLICATION_M3U8).build()
                     exo.setMediaSource(HlsMediaSource.Factory(dsFactory).createMediaSource(fallback))
                     exo.prepare()
@@ -528,7 +750,7 @@ class PlayerActivity : AppCompatActivity() {
             exo.prepare()
             player = exo
             playerView.player = exo
-            setControlsVisible(false) // Start clean — tap anywhere to show bottom controls!
+            setControlsVisible(false)
             handler.removeCallbacks(tickRunnable)
             handler.post(tickRunnable)
         } catch (e: Exception) {
@@ -621,16 +843,16 @@ class PlayerActivity : AppCompatActivity() {
                 when (which) {
                     0 -> {
                         store.subsEnabled = false
-                        ccBtn?.text = "CC:Off ▾"
+                        ccBtn?.text = "CC Off ▾"
                         player?.let { it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build() }
                     }
                     1 -> { store.subSizeSp = 14f; applyCaptionSize() }
                     2 -> { store.subSizeSp = 18f; applyCaptionSize() }
                     3 -> { store.subSizeSp = 24f; applyCaptionSize() }
                     else -> {
-                        val (lbl, pair) = textTracks[which - 4]
+                        val (_, pair) = textTracks[which - 4]
                         store.subsEnabled = true
-                        ccBtn?.text = "CC:On ▾"
+                        ccBtn?.text = "CC ▾"
                         player?.let {
                             it.trackSelectionParameters = it.trackSelectionParameters.buildUpon()
                                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -689,6 +911,7 @@ class PlayerActivity : AppCompatActivity() {
         saveCurrentProgress()
         player?.release()
         player = null
+        hlsProxy.stop()
         scope.cancel()
         super.onDestroy()
     }
