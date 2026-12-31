@@ -4,13 +4,13 @@ Ultra-low-RAM native **Windows PC** and **Android** streaming client for **Movie
 
 ## Releases & Auto-Update
 
-Both the Windows desktop app and the Android app include a **detailed bottom Update bar** that checks `https://api.github.com/repos/zaxslikesu456-ship-it/KomaDeck/releases/latest`:
+Both the Windows desktop app and the Android app include a **detailed bottom Update bar** that checks `https://api.github.com/repos/zaxdroo/KomaDeck/releases/latest`:
 
 - Displays installed version vs latest GitHub tag, publish date, changelog/release notes, package name, file size, and download count.
 - **Windows:** downloads `KomaDeck.exe`, verifies the PE header, swaps the binary safely after exit, and relaunches automatically.
 - **Android:** downloads `KomaDeck-android.apk` with live progress and launches the system package installer via `FileProvider`.
 
-Download binaries from the [Releases](https://github.com/zaxslikesu456-ship-it/KomaDeck/releases) page.
+Download binaries from the [Releases](https://github.com/zaxdroo/KomaDeck/releases) page.
 
 ## Windows Native App (`desktop/`)
 

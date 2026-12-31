@@ -12,7 +12,7 @@
 namespace kd {
 
 inline constexpr const char* APP_VERSION = "1.0.8";
-inline constexpr const char* GH_REPO     = "zaxslikesu456-ship-it/KomaDeck";
+inline constexpr const char* GH_REPO     = "zaxdroo/KomaDeck";
 
 struct UpdateInfo {
     bool checked = false;

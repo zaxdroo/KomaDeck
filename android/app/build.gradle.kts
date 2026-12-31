@@ -13,7 +13,7 @@ android {
         targetSdk = 36
         versionCode = 9
         versionName = "1.0.8"
-        buildConfigField("String", "GH_REPO", "\"zaxslikesu456-ship-it/KomaDeck\"")
+        buildConfigField("String", "GH_REPO", "\"zaxdroo/KomaDeck\"")
     }
 
     buildFeatures {
